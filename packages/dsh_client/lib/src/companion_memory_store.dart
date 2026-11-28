@@ -24,6 +24,7 @@ part 'companion_memory_maintenance_store.dart';
 part 'companion_affinity_store.dart';
 part 'companion_memory_embedding_store.dart';
 part 'companion_notice_store.dart';
+part 'companion_screen_store.dart';
 
 const _memoryEvidenceSelect = '''
   SELECT s.*, m.role, m.scope, m.first_seq, m.said_at_utc, m.offset_minutes, m.edited_at_utc
@@ -84,7 +85,7 @@ class CompanionMemoryStore {
       _db.execute('PRAGMA foreign_keys = ON');
       _db.execute('PRAGMA busy_timeout = 1000');
       final version = _db.select('PRAGMA user_version').single['user_version'] as int;
-      if (version > 17) {
+      if (version > 18) {
         throw const DshRemoteException('companion/newer-store', 'This memory store needs a newer app', {'status': 409});
       }
       if (version == 0) {
@@ -309,6 +310,7 @@ class CompanionMemoryStore {
         });
       }
       if (version < 17) _migrateNotices();
+      if (version < 18) _migrateScreen();
       _transaction(() {
         // A cold process can read old effects, but cannot retry an unknown
         // dispatched maintenance source under a new claim identity.
