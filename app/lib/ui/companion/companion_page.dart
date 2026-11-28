@@ -2569,52 +2569,58 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     _stage.command('covered', {'on': false});
   }
 
-  List<CompanionLogEntry> get _visibleLightEntries {
-    List<CompanionLogEntry> read(List<CompanionLine> lines, {bool legacy = false, String? speaking}) => [
-      for (final entry in companionLogFromLight(lines, speaking: speaking))
-        if (legacy && entry.speaker == CompanionLogSpeaker.her)
-          CompanionLogEntry.her(entry.text, who: context.l10n.companionLegacyConversation)
-        else
-          entry,
-    ];
-    List<CompanionLogEntry> saved() {
-      final store = _memoryOwner?.store;
-      if (store == null) return const [];
-      final role = _attachment.characterId;
-      List<CompanionLogEntry> project() => [
-        for (final row in store.messages())
-          if ((row['session_id']! as String).startsWith('light:') &&
-              (row['character_id'] == null || row['character_id'] == role))
-            ...read([
-              row['role'] == 'user'
-                  ? CompanionLine.user(row['text']! as String)
-                  : CompanionLine.her(row['text']! as String),
-            ], legacy: row['character_id'] == null),
-      ];
-      if (!_logOpen) return project();
-      // New/edited messages advance next_seq. Forget can remove older messages
-      // under an existing sequence and advances control_revision instead.
-      final archive = store.archive;
-      final key = (
-        store,
-        archive['next_seq']! as int,
-        archive['control_revision']! as int,
-        role,
-        context.l10n.companionLegacyConversation,
-      );
-      final previous = _savedLightLog;
-      if (previous != null && previous.key == key) return previous.entries;
-      final entries = project();
-      _savedLightLog = (key: key, entries: entries);
-      return entries;
-    }
+  /// One light line (or the line she is speaking now) as log entries. Legacy
+  /// lines of hers carry the old conversation's name instead of her own.
+  List<CompanionLogEntry> _lightLineEntries(List<CompanionLine> lines, {bool legacy = false, String? speaking}) => [
+    for (final entry in companionLogFromLight(lines, speaking: speaking))
+      if (legacy && entry.speaker == CompanionLogSpeaker.her)
+        CompanionLogEntry.her(entry.text, who: context.l10n.companionLegacyConversation)
+      else
+        entry,
+  ];
 
-    return [
-      ...read(_lightHistory?.lines ?? const [], legacy: true),
-      ...saved(),
-      ...read(const [], speaking: _attachment.pendingText),
+  /// The light session's stored lines as log entries, cached by the store's
+  /// sequence. The light agent's own lines live only here, never in the
+  /// engine session: her screen replies (and the rest of the phone-side
+  /// conversation). The full-mode log appends them so the backlog shows
+  /// everything said in this room.
+  List<CompanionLogEntry> _savedLightEntries() {
+    final store = _memoryOwner?.store;
+    if (store == null) return const [];
+    final role = _attachment.characterId;
+    List<CompanionLogEntry> project() => [
+      for (final row in store.messages())
+        if ((row['session_id']! as String).startsWith('light:') &&
+            (row['character_id'] == null || row['character_id'] == role))
+          ..._lightLineEntries([
+            row['role'] == 'user'
+                ? CompanionLine.user(row['text']! as String)
+                : CompanionLine.her(row['text']! as String),
+          ], legacy: row['character_id'] == null),
     ];
+    if (!_logOpen) return project();
+    // New/edited messages advance next_seq. Forget can remove older messages
+    // under an existing sequence and advances control_revision instead.
+    final archive = store.archive;
+    final key = (
+      store,
+      archive['next_seq']! as int,
+      archive['control_revision']! as int,
+      role,
+      context.l10n.companionLegacyConversation,
+    );
+    final previous = _savedLightLog;
+    if (previous != null && previous.key == key) return previous.entries;
+    final entries = project();
+    _savedLightLog = (key: key, entries: entries);
+    return entries;
   }
+
+  List<CompanionLogEntry> get _visibleLightEntries => [
+    ..._lightLineEntries(_lightHistory?.lines ?? const [], legacy: true),
+    ..._savedLightEntries(),
+    ..._lightLineEntries(const [], speaking: _attachment.pendingText),
+  ];
 
   Widget _log(String name) {
     final id = _sessionId;
@@ -2622,7 +2628,16 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
       final chat = ref.watch(chatProvider(id));
       return CompanionLog(
         key: ValueKey('log-host:$id'),
-        entries: companionLogFromChat(chat.items, emotions: _moves.emotionLabels, actions: _moves.actionLabels),
+        entries: [
+          ...companionLogFromChat(chat.items, emotions: _moves.emotionLabels, actions: _moves.actionLabels),
+          // Her screen replies (and the rest of the phone-side conversation)
+          // live only in the store, never in the engine session: append them
+          // so the backlog shows everything said in this room. They never
+          // duplicate the engine session's items. They are appended as the
+          // newest lines; a screen reply is produced in real time, so that is
+          // where it belongs when it arrives.
+          ..._savedLightEntries(),
+        ],
         name: name,
         onClose: _closeLog,
         onOpenChat: _openFullChat,
