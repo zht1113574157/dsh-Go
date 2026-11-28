@@ -222,7 +222,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   /// The backlog is over her (companion_log.dart).
   bool _logOpen = false;
   bool _phoneLog = false;
-  ({(CompanionMemoryStore, int, int, String?, String) key, List<CompanionLogEntry> entries})? _savedLightLog;
+  ({(CompanionMemoryStore, int, int, String?, String) key, List<({int atMs, CompanionLogEntry entry})> entries})? _savedLightLog;
 
   /// What she's doing in her corner (the stage's word for it).
   String _home = 'idle';
@@ -2579,24 +2579,24 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
         entry,
   ];
 
-  /// The light session's stored lines as log entries, cached by the store's
-  /// sequence. The light agent's own lines live only here, never in the
-  /// engine session: her screen replies (and the rest of the phone-side
-  /// conversation). The full-mode log appends them so the backlog shows
-  /// everything said in this room.
-  List<CompanionLogEntry> _savedLightEntries() {
+  /// The light session's stored lines as (time, entry) pairs, cached by the
+  /// store's sequence. The light agent's own lines live only here, never in
+  /// the engine session: her screen replies (and the rest of the phone-side
+  /// conversation). The time is the row's said_at_utc (UTC epoch ms).
+  List<({int atMs, CompanionLogEntry entry})> _savedLightTimed() {
     final store = _memoryOwner?.store;
     if (store == null) return const [];
     final role = _attachment.characterId;
-    List<CompanionLogEntry> project() => [
+    List<({int atMs, CompanionLogEntry entry})> project() => [
       for (final row in store.messages())
         if ((row['session_id']! as String).startsWith('light:') &&
             (row['character_id'] == null || row['character_id'] == role))
-          ..._lightLineEntries([
+          for (final entry in _lightLineEntries([
             row['role'] == 'user'
                 ? CompanionLine.user(row['text']! as String)
                 : CompanionLine.her(row['text']! as String),
-          ], legacy: row['character_id'] == null),
+          ], legacy: row['character_id'] == null))
+            (atMs: row['said_at_utc']! as int, entry: entry),
     ];
     if (!_logOpen) return project();
     // New/edited messages advance next_seq. Forget can remove older messages
@@ -2616,6 +2616,43 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     return entries;
   }
 
+  /// The light session's stored lines as plain entries (the timed pairs
+  /// without their times), for the phone-mode log.
+  List<CompanionLogEntry> _savedLightEntries() => [for (final t in _savedLightTimed()) t.entry];
+
+  /// When a chat item was said, for ordering the log. User and assistant
+  /// items carry their time; tool and notice items do not, so they borrow the
+  /// previous item's time (they belong to its turn).
+  DateTime? _chatItemTime(ChatItem item) => switch (item) {
+    UserChatItem(:final time) => time,
+    AssistantChatItem(:final time) => time,
+    _ => null,
+  };
+
+  /// The full-mode log, ordered by when each line was said: the engine
+  /// session's items merged with the store's light lines. Both sides carry a
+  /// time (chat items: [time], store rows: said_at_utc, both UTC epoch ms),
+  /// so a screen reply lands in its real chronological spot instead of
+  /// floating at the bottom. Ties keep their source order (chat first).
+  List<CompanionLogEntry> _mergedLogEntries(List<ChatItem> items) {
+    final timed = <({int atMs, int order, CompanionLogEntry entry})>[];
+    var order = 0;
+    DateTime? lastTime;
+    for (final item in items) {
+      final own = _chatItemTime(item);
+      if (own != null) lastTime = own;
+      final time = lastTime ?? DateTime.now();
+      for (final entry in companionLogFromChat([item], emotions: _moves.emotionLabels, actions: _moves.actionLabels)) {
+        timed.add((atMs: time.millisecondsSinceEpoch, order: order++, entry: entry));
+      }
+    }
+    for (final t in _savedLightTimed()) {
+      timed.add((atMs: t.atMs, order: order++, entry: t.entry));
+    }
+    timed.sort((a, b) => a.atMs != b.atMs ? a.atMs.compareTo(b.atMs) : a.order.compareTo(b.order));
+    return [for (final t in timed) t.entry];
+  }
+
   List<CompanionLogEntry> get _visibleLightEntries => [
     ..._lightLineEntries(_lightHistory?.lines ?? const [], legacy: true),
     ..._savedLightEntries(),
@@ -2628,16 +2665,9 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
       final chat = ref.watch(chatProvider(id));
       return CompanionLog(
         key: ValueKey('log-host:$id'),
-        entries: [
-          ...companionLogFromChat(chat.items, emotions: _moves.emotionLabels, actions: _moves.actionLabels),
-          // Her screen replies (and the rest of the phone-side conversation)
-          // live only in the store, never in the engine session: append them
-          // so the backlog shows everything said in this room. They never
-          // duplicate the engine session's items. They are appended as the
-          // newest lines; a screen reply is produced in real time, so that is
-          // where it belongs when it arrives.
-          ..._savedLightEntries(),
-        ],
+        // The engine session's items merged with the store's light lines
+        // (her screen replies), ordered by when each was said.
+        entries: _mergedLogEntries(chat.items),
         name: name,
         onClose: _closeLog,
         onOpenChat: _openFullChat,
