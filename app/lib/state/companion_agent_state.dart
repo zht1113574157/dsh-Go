@@ -49,7 +49,7 @@ final companionAgentProvider = Provider<CompanionAgent>((ref) {
   // only runs when this provider is first read (companion room page,
   // always-on service). If neither ever runs, the host never starts — see
   // the startup-coverage note on CompanionNoticeHost.
-  final host = CompanionNoticeHost(ref: ref, channel: CompanionNotices.instance, agent: agent);
+  final host = CompanionNoticeHost(ref: ref, channel: ref.read(companionNoticesProvider), agent: agent);
   unawaited(host.start());
   ref.onDispose(() {
     agent.dispose();

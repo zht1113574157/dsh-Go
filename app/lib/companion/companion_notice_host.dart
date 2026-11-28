@@ -81,7 +81,7 @@ class CompanionNoticeHost extends ChangeNotifier {
     if (_closed) return;
     // Notifications only exist on Android (NotificationListenerService).
     if (ref.read(operatingSystemProvider) != 'android') return;
-    _feedSub = SharedContextFeed.instance.revisions.listen((_) => _onFeedRevision());
+    _feedSub = SharedContextFeed.instance.revisions.listen(_onFeedRevision);
     PersonalAssistantSettings.instance.addListener(_onSettingsChanged);
     // Load the memory owner up front, independent of the bridge toggle:
     // screen memory needs it even when the bridge is off (§3.1).
