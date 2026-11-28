@@ -4,18 +4,18 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../state/provider_keys.dart';
 import '../state/providers_state.dart';
 
-/// Where the notice triage sends its classification request: a configured
-/// custom provider, spoken in the protocol that provider is configured for,
-/// with the key the app already keeps for that provider.
+/// Where the light client sends its model requests: a configured custom
+/// provider, spoken in the protocol that provider is configured for, with
+/// the key the app already keeps for that provider.
 ///
-/// The triage follows the main conversation's custom model: the same
+/// The light client follows the main conversation's custom model: the same
 /// provider, the same model, the same protocol. A provider whose configured
 /// protocol is OpenAI is preferred (the main chat's custom-siliconflow runs
 /// OpenAI); a provider configured for Anthropic is used as-is; a provider
 /// with no configured protocol defaults to OpenAI. The DeepSeek settings key
 /// and the hardcoded endpoint/model stay the fallback:
 /// [resolveCompanionNoticeRoute] returns null when no custom provider
-/// qualifies, and the host then builds the model exactly as before.
+/// qualifies, and the callers then use the DeepSeek default exactly as before.
 class CompanionNoticeRoute {
   const CompanionNoticeRoute({
     required this.provider,
@@ -83,3 +83,19 @@ Future<CompanionNoticeRoute?> resolveCompanionNoticeRoute(Ref ref) async {
     return null;
   }
 }
+
+/// The custom-provider route the host resolved at startup, shared by the
+/// whole light client (triage, light-mode conversation, memory extraction).
+/// Null until the host resolves it, or when no custom provider qualifies
+/// (then the Light default — official DeepSeek + settings key — applies).
+/// The host sets it once per start; the light transports read it at call
+/// time, so a route resolved after a call started does not affect that call.
+class CompanionNoticeRouteNotifier extends Notifier<CompanionNoticeRoute?> {
+  @override
+  CompanionNoticeRoute? build() => null;
+
+  void set(CompanionNoticeRoute? route) => state = route;
+}
+
+final companionNoticeRouteProvider =
+    NotifierProvider<CompanionNoticeRouteNotifier, CompanionNoticeRoute?>(CompanionNoticeRouteNotifier.new);

@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../companion/companion_agent.dart';
 import '../companion/companion_notice_channel.dart';
 import '../companion/companion_notice_host.dart';
+import '../companion/companion_notice_route.dart';
 import '../companion/companion_screen_observer.dart';
 import '../companion/companion_memory_worker.dart';
 import '../companion/companion_state.dart';
@@ -76,6 +77,7 @@ final companionAgentMemoryTransportProvider = Provider<CompanionMemoryTransport>
   return CompanionLightMemoryTransport(
     apiKey: () => ref.read(settingsProvider).apiKey,
     client: () => ref.read(companionLightClientProvider)(),
+    route: () => ref.read(companionNoticeRouteProvider),
   );
 });
 

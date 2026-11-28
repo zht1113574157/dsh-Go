@@ -196,6 +196,10 @@ class CompanionNoticeHost extends ChangeNotifier {
       // before. Resolution is best-effort: any failure degrades to
       // the DeepSeek fallback.
       final route = await resolveCompanionNoticeRoute(ref);
+      // Share the route with the light client (light-mode conversation and
+      // memory extraction), so they use the same custom provider as the
+      // triage instead of the DeepSeek default.
+      ref.read(companionNoticeRouteProvider.notifier).set(route);
       final model = CompanionNoticeModel(
         owner: owner,
         client: () => ref.read(companionLightClientProvider)(),

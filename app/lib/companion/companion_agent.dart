@@ -35,6 +35,7 @@ import 'companion_host_memory_transport.dart';
 import 'companion_light.dart';
 import 'companion_memory.dart';
 import 'companion_notice_decision.dart';
+import 'companion_notice_route.dart';
 import 'companion_notice_triage.dart';
 import 'companion_memory_worker.dart';
 import 'companion_keeper.dart';
@@ -158,6 +159,14 @@ class CompanionAgent extends ChangeNotifier {
   int _replies = 0;
   bool _disposed = false;
 
+  /// The light transport for the phone route, using the custom-provider
+  /// route the host resolved when one is set (else the DeepSeek default).
+  CompanionLightMemoryTransport _lightTransport() => CompanionLightMemoryTransport(
+    apiKey: _apiKey,
+    client: _client,
+    route: () => _ref?.read(companionNoticeRouteProvider),
+  );
+
   bool get running => (_run?.running ?? false) || _asideRequest != null;
   String get text => _run?.text ?? '';
   CompanionLightError? get error => _run?.error;
@@ -255,7 +264,7 @@ class CompanionAgent extends ChangeNotifier {
           await visit.sendInSession(run, scope);
         } on Object catch (error) {
           final retry = visit.hostAttempt;
-          final phone = CompanionLightMemoryTransport(apiKey: _apiKey, client: _client);
+          final phone = _lightTransport();
           final failure = _turnFailure(error);
           final eligible = failure is CompanionHostError && {
             CompanionHostFailure.disconnected, CompanionHostFailure.unavailable, CompanionHostFailure.modelUnavailable,
@@ -329,9 +338,9 @@ class CompanionAgent extends ChangeNotifier {
     if (ref == null) {
       final route = _memoryTransport?.call();
       if (forMemory || route is CompanionHostMemoryTransport) {
-        return route ?? CompanionLightMemoryTransport(apiKey: _apiKey, client: _client);
+        return route ?? _lightTransport();
       }
-      return CompanionLightMemoryTransport(apiKey: _apiKey, client: _client);
+      return _lightTransport();
     }
     final mode = ref.read(companionModeProvider);
     final connection = ref.read(activeConnectionProvider).value;
@@ -339,11 +348,11 @@ class CompanionAgent extends ChangeNotifier {
       // The existing background route may deliberately be unconfigured while
       // chat has its own valid key/client. Keep those Light contracts separate.
       return forMemory
-          ? _memoryTransport?.call() ?? CompanionLightMemoryTransport(apiKey: _apiKey, client: _client)
-          : CompanionLightMemoryTransport(apiKey: _apiKey, client: _client);
+          ? _memoryTransport?.call() ?? _lightTransport()
+          : _lightTransport();
     }
     // Full keeps its source and tools when only this model round uses the phone.
-    final phone = CompanionLightMemoryTransport(apiKey: _apiKey, client: _client);
+    final phone = _lightTransport();
     if (connection == null) {
       if (phone.configured) return phone;
       throw const CompanionHostError(CompanionHostFailure.disconnected);
@@ -578,7 +587,7 @@ class CompanionAgent extends ChangeNotifier {
     int historyCount,
   ) async {
     final selected = run.phoneRoute
-        ? CompanionLightMemoryTransport(apiKey: _apiKey, client: _client)
+        ? _lightTransport()
         : await _modelTransport(isCurrent: () => _turnCurrent(run));
     if (!_current(run)) return null;
     if (selected is! CompanionAgentModelTransport) {
@@ -671,7 +680,7 @@ class CompanionAgent extends ChangeNotifier {
         answered = message != null;
         return message == null ? null : (message: message, requestId: requestId);
       } on CompanionHostError catch (error) {
-        final phone = CompanionLightMemoryTransport(apiKey: _apiKey, client: _client);
+        final phone = _lightTransport();
         if (route is! CompanionHostMemoryTransport ||
             error.hostFailure == CompanionHostFailure.selectionChanged ||
             !request.notSentProven ||
