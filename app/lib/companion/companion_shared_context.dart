@@ -152,7 +152,7 @@ class SharedContextFeed {
 
   void _prune(int nowMs) {
     _notices.removeWhere((n) => nowMs - n.atMs >= noticeMaxAgeMs);
-    _screenHistory.removeWhere((s) => nowMs - s.observedAtMs >= noticeMaxAgeMs);
+    _screenHistory.removeWhere((s) => nowMs - s.observedAtMs >= screenMaxAgeMs);
   }
 
   /// Adds a judged notification. Same eventId twice is one entry; over the

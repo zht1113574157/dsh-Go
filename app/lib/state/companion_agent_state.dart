@@ -1,10 +1,14 @@
 // Every companion window shares the phone model/tool loop. Full mode resolves
 // each model round through its Host; Light retains the direct phone route.
 
+import 'dart:async';
+
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../companion/companion_agent.dart';
+import '../companion/companion_notice_channel.dart';
+import '../companion/companion_notice_host.dart';
 import '../companion/companion_memory_worker.dart';
 import '../companion/companion_state.dart';
 import '../usage/usage_stats.dart';
@@ -39,7 +43,18 @@ final companionAgentProvider = Provider<CompanionAgent>((ref) {
       }
     },
   );
-  ref.onDispose(agent.dispose);
+  // App-level notification host (spec §3.1.3): triage lives here, not in a
+  // visit, so it runs as long as the app process does. The host is retained
+  // by this onDispose closure and starts once, guarded internally. NOTE: this
+  // only runs when this provider is first read (companion room page,
+  // always-on service). If neither ever runs, the host never starts — see
+  // the startup-coverage note on CompanionNoticeHost.
+  final host = CompanionNoticeHost(ref: ref, channel: CompanionNotices.instance, agent: agent);
+  unawaited(host.start());
+  ref.onDispose(() {
+    agent.dispose();
+    unawaited(host.close());
+  });
   return agent;
 });
 
