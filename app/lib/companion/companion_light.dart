@@ -623,7 +623,9 @@ Stream<String> _streamCompanionOpenAiMessage({
       'model': model ?? companionLightModel,
       'stream': true,
       'max_tokens': maxTokens,
-      'stream_options': {'include_usage': true},
+      // No stream_options: some OpenAI-compatible vendors reject it (400),
+      // and usage is optional — a missing usage chunk just leaves the
+      // receipt's token counts null.
       'messages': [
         {'role': 'system', 'content': system},
         ...messages,
