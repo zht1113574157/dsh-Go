@@ -1,6 +1,8 @@
 // App-level host for notification triage (spec §3.1). Owns the
 // CompanionNoticeTriage and its CompanionNoticeModel; lives as long as the
 // app process, independent of any companion visit or chat session.
+// It also owns the single screen observer (§4), started by the screen
+// toggles, so screen sampling runs without the always-on companion.
 //
 // The host is created in `companionAgentProvider` (companion_agent_state.dart)
 // and retained by that provider's onDispose closure. It starts the triage
@@ -21,6 +23,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../state/android_features.dart';
+import '../state/companion_agent_state.dart'; // NB: companion_agent_state.dart imports this file; the cycle is lazy-only (provider factories + method bodies), no top-level init crosses it.
+import '../state/models_state.dart' show modelSelectionScopeProvider;
 import '../state/connection_state.dart';
 import '../state/settings_state.dart';
 import '../usage/usage_stats.dart';
@@ -34,6 +38,8 @@ import 'companion_notice_decision.dart';
 import 'companion_notice_model.dart';
 import 'companion_notice_rate.dart';
 import 'companion_notice_triage.dart';
+import 'companion_residency.dart';
+import 'companion_screen_observer.dart';
 import 'companion_shared_context.dart';
 import 'companion_state.dart';
 
@@ -51,6 +57,12 @@ class CompanionNoticeHost extends ChangeNotifier {
   CompanionMemoryOwner? _owner;
   String? _rootPath;
   CompanionNoticeTriage? _triage;
+  // Screen observer (§4): App-level, owned by the host, not the resident
+  // owner. One instance, shared with the companion page's screen sheet via
+  // companionScreenObserverProvider; the host only starts/stops it.
+  CompanionScreenObserver? _screen;
+  ProviderSubscription<Object>? _screenRoute;
+  ProviderSubscription<bool>? _powerSub;
   StreamSubscription<int>? _feedSub;
   Timer? _snapshotTimer;
   Future<void> _toggleChain = Future.value();
@@ -87,6 +99,7 @@ class CompanionNoticeHost extends ChangeNotifier {
     // screen memory needs it even when the bridge is off (§3.1).
     await _ensureOwner();
     await _applyBridgeToggle();
+    _applyScreenToggle();
   }
 
   Future<void> close() async {
@@ -98,12 +111,43 @@ class CompanionNoticeHost extends ChangeNotifier {
     _feedSub = null;
     PersonalAssistantSettings.instance.removeListener(_onSettingsChanged);
     await _stopTriage();
+    _stopScreen();
     _owner = null;
   }
 
   void _onSettingsChanged() {
     if (_closed) return;
     unawaited(_applyBridgeToggle());
+    _applyScreenToggle();
+  }
+
+  /// Starts the screen observer when either screen toggle is on, stops it
+  /// when both are off. Idempotent: start/stop guard themselves. The
+  /// observer's native registration makes `resident_active` true, so no
+  /// native change is needed; the resident owner no longer owns an observer.
+  void _applyScreenToggle() {
+    if (_closed) return;
+    final settings = PersonalAssistantSettings.instance;
+    if (settings.screenContext || settings.screenMemory) {
+      _screen ??= ref.read(companionScreenObserverProvider);
+      _screenRoute ??= ref.listen(modelSelectionScopeProvider, (_, _) => agent.modelRouteChanged());
+      _powerSub ??= ref.listen(
+        companionResidencyProvider.select((s) => s.reducedPower),
+        (_, value) => _screen?.setReducedPower(value),
+      );
+      _screen!.setReducedPower(ref.read(companionResidencyProvider).reducedPower);
+      _screen!.start();
+    } else {
+      _stopScreen();
+    }
+  }
+
+  void _stopScreen() {
+    _screen?.stop();
+    _screenRoute?.close();
+    _screenRoute = null;
+    _powerSub?.close();
+    _powerSub = null;
   }
 
   /// Serializes bridge on/off flips so a slow start cannot overlap a stop.

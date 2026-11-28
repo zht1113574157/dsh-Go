@@ -179,6 +179,8 @@ internal class BubbleView(context: Context, onTap: () -> Unit) : LinearLayout(co
     val tailPx: Int get() = bg.tailH.toInt()
 
     fun bind(b: PetBubble) {
+        // A companion reply wraps to several lines; anything else keeps its one-line title.
+        text.maxLines = if (b.kind == "companion") COMPANION_LINES else 1
         text.text = b.line
         val more = b.ask?.text ?: b.detail
         detail.text = more
@@ -301,6 +303,9 @@ internal class BubbleView(context: Context, onTap: () -> Unit) : LinearLayout(co
 
         /** A request: up to four lines, and answered only when it fits them whole. */
         const val ASK_LINES = 4
+
+        /** A companion reply: up to ten lines, so a short reply shows whole instead of one truncated line. */
+        const val COMPANION_LINES = 10
     }
 }
 

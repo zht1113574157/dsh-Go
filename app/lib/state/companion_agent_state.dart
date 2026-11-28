@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../companion/companion_agent.dart';
 import '../companion/companion_notice_channel.dart';
 import '../companion/companion_notice_host.dart';
+import '../companion/companion_screen_observer.dart';
 import '../companion/companion_memory_worker.dart';
 import '../companion/companion_state.dart';
 import '../usage/usage_stats.dart';
@@ -56,6 +57,17 @@ final companionAgentProvider = Provider<CompanionAgent>((ref) {
     unawaited(host.close());
   });
   return agent;
+});
+
+/// The single screen observer, owned App-level. The notice host starts/stops
+/// it by the screen toggles (not the resident owner), and the companion
+/// page's screen sheet reads the same instance for its state. Created here
+/// so both sides share one object; the host controls its lifecycle, this
+/// provider only owns the instance (disposed with the agent provider).
+final companionScreenObserverProvider = Provider<CompanionScreenObserver>((ref) {
+  final observer = CompanionScreenObserver(agent: ref.watch(companionAgentProvider));
+  ref.onDispose(observer.dispose);
+  return observer;
 });
 
 /// Light mode keeps its existing phone transport, including the unset offline default.

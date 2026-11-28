@@ -20,7 +20,6 @@ import '../../companion/companion_residency.dart';
 import '../../companion/companion_adapt.dart';
 import '../../companion/companion_agent.dart';
 import '../../companion/companion_agent_task_ui.dart';
-import '../../companion/companion_always_on.dart' show companionAlwaysOnOwnerProvider;
 import '../../companion/companion_float.dart' show companionPackNameProvider;
 import '../../state/companion_agent_state.dart';
 import '../../companion/companion_initiative.dart';
@@ -3029,10 +3028,10 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     );
   }
 
-  /// 陪你看屏幕: the resident observer's settings. Native state is the authority;
+  /// 陪你看屏幕: the App-level observer's settings. Native state is the authority;
   /// the sheet only mirrors it and sends changes back.
   void _openScreen() {
-    final screen = ref.read(companionAlwaysOnOwnerProvider).screen;
+    final screen = ref.read(companionScreenObserverProvider);
     unawaited(screen.refresh());
     unawaited(
       showAppSheet<void>(
