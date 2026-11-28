@@ -34,6 +34,7 @@ import 'companion_session_tools.dart';
 import 'companion_host_memory_transport.dart';
 import 'companion_light.dart';
 import 'companion_memory.dart';
+import 'companion_notice_decision.dart';
 import 'companion_notice_triage.dart';
 import 'companion_memory_worker.dart';
 import 'companion_keeper.dart';
@@ -79,6 +80,21 @@ class CompanionAgent extends ChangeNotifier {
   _CompanionAgentVisit? _visit;
   final _noticePending = <_PendingNotice>[];
   String? get noticeFailure => _visit?.notices?.failure;
+
+  /// Hands a host-triaged say decision to the live visit for presentation
+  /// (spec §3.1.2). Returns false when there is no live visit — not an
+  /// error: the decision stays in the shared feed and any session sees it in
+  /// the next snapshot. `_visit` and `_VisitNotices` are library-private, so
+  /// the host cannot call them directly.
+  bool deliverNoticeDecision(CompanionNoticeDecision decision) {
+    if (_disposed) return false;
+    final visit = _visit;
+    if (visit == null || visit.closed) return false;
+    final notices = visit.notices;
+    if (notices == null) return false;
+    notices.receiveFromHost(decision);
+    return true;
+  }
 
   /// The Page keeps this particular attachment. Old window actions never
   /// resolve through a later current visit on this process owner.

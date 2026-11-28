@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'companion_agent.dart';
 import 'companion_screen_pace.dart';
+import 'companion_shared_context.dart';
 
 /// The resident owner holds one instance beside its existing CompanionAgent.
 /// Native state is the settings/pause authority. This object owns no Agent,
@@ -338,6 +339,17 @@ class CompanionScreenObserver {
       if (!await _permit('cheap', token) || !_enabled || generation != _generation) return;
       _pace.cheapStarted(now);
       if (!await _valid(token, generation)) return;
+      // Shared context (spec §4.1): the sampled text enters the feed before
+      // classification. No model call, no token cost — just the text that was
+      // already sampled. The toggle gate lives inside recordScreen; the
+      // classification below only adds the scene/mood/salience reading.
+      SharedContextFeed.instance.recordScreen(
+        text: sample['text'] as String,
+        app: sample['package_name'] as String,
+        windowTitle: sample['window_title'] as String?,
+        captureMethod: sample['capture_method'] as String,
+        observedAtMs: sample['observed_at_ms'] as int,
+      );
       final reading = CompanionScreenReading.parse(
         await agent.classifyScreen(
           context: context,
@@ -347,6 +359,10 @@ class CompanionScreenObserver {
         ),
       );
       if (reading == null || !await _valid(token, generation)) return;
+      // The classification reading completes the feed entry recorded above;
+      // without a live visit there is no classification and the entry keeps
+      // nulls. The host's memory write (§4.2) also needs this scene.
+      SharedContextFeed.instance.updateScreenReading(scene: reading.scene, mood: reading.mood, salience: reading.salience);
       // This is only a local same-day activity label; no screenshot or source text.
       await _channel.invokeMethod<Object?>('companionScreenState', {'op': 'note', 'scene': reading.scene});
       if (!_enabled || generation != _generation) return;

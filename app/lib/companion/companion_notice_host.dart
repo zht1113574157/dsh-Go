@@ -1,0 +1,290 @@
+// App-level host for notification triage (spec §3.1). Owns the
+// CompanionNoticeTriage and its CompanionNoticeModel; lives as long as the
+// app process, independent of any companion visit or chat session.
+//
+// The host is created in `companionAgentProvider` (companion_agent_state.dart)
+// and retained by that provider's onDispose closure. It starts the triage
+// when the notice-bridge toggle is on, writes judged notifications to the
+// shared feed (and to memory for remember), hands say decisions to a live
+// visit for presentation, and flushes the shared feed to
+// `context-snapshot.json` (debounced).
+//
+// NOTE on startup coverage: the host starts when `companionAgentProvider` is
+// first read (companion room page, always-on service). If neither ever runs,
+// the host never starts. TeleAgent must confirm at build/phone-test time that
+// the provider is read at app startup, or move `host.start()` to the app's
+// startup sequence.
+import 'dart:async';
+
+import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../state/android_features.dart';
+import '../state/connection_state.dart';
+import '../state/settings_state.dart';
+import '../usage/usage_stats.dart';
+import 'companion_agent.dart';
+import 'companion_assistant_settings.dart';
+import 'companion_context.dart';
+import 'companion_float.dart';
+import 'companion_memory.dart';
+import 'companion_notice_channel.dart';
+import 'companion_notice_decision.dart';
+import 'companion_notice_model.dart';
+import 'companion_notice_rate.dart';
+import 'companion_notice_triage.dart';
+import 'companion_shared_context.dart';
+import 'companion_state.dart';
+
+class CompanionNoticeHost extends ChangeNotifier {
+  CompanionNoticeHost({required this.ref, required this.channel, required this.agent});
+
+  final Ref ref;
+  final CompanionNotices channel;
+
+  /// The companion agent, only used to route say decisions to a live visit
+  /// (`deliverNoticeDecision`). Passed in (not read from a provider) so this
+  /// file does not import companion_agent_state.dart.
+  final CompanionAgent agent;
+
+  CompanionMemoryOwner? _owner;
+  String? _rootPath;
+  CompanionNoticeTriage? _triage;
+  StreamSubscription<int>? _feedSub;
+  Timer? _snapshotTimer;
+  Future<void> _toggleChain = Future.value();
+  bool _started = false;
+  bool _closed = false;
+  String? _failure;
+
+  /// Last failure code, for the agent/debugging. Null when healthy.
+  String? get failure => _failure;
+
+  // Screen-memory throttle (§4.2): same app + scene within 10 minutes, or a
+  // low-salience repeat of the same text, is not written twice.
+  String? _lastScreenApp;
+  String? _lastScreenScene;
+  int _lastScreenAtMs = 0;
+  String _lastScreenPrefix = '';
+
+  void _fail(String code) {
+    if (_failure == code) return;
+    _failure = code;
+    notifyListeners();
+  }
+
+  Future<void> start() async {
+    if (_started || _closed) return;
+    _started = true;
+    await PersonalAssistantSettings.instance.ensureInitialized();
+    if (_closed) return;
+    // Notifications only exist on Android (NotificationListenerService).
+    if (ref.read(operatingSystemProvider) != 'android') return;
+    _feedSub = SharedContextFeed.instance.revisions.listen((_) => _onFeedRevision());
+    PersonalAssistantSettings.instance.addListener(_onSettingsChanged);
+    await _applyBridgeToggle();
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _snapshotTimer?.cancel();
+    _snapshotTimer = null;
+    await _feedSub?.cancel();
+    _feedSub = null;
+    PersonalAssistantSettings.instance.removeListener(_onSettingsChanged);
+    await _stopTriage();
+    _owner = null;
+  }
+
+  void _onSettingsChanged() {
+    if (_closed) return;
+    unawaited(_applyBridgeToggle());
+  }
+
+  /// Serializes bridge on/off flips so a slow start cannot overlap a stop.
+  Future<void> _applyBridgeToggle() {
+    _toggleChain = _toggleChain.then((_) => _applyBridgeToggleNow());
+    return _toggleChain;
+  }
+
+  Future<void> _applyBridgeToggleNow() async {
+    if (_closed) return;
+    if (PersonalAssistantSettings.instance.noticeBridge) {
+      if (_triage == null) await _startTriage();
+    } else {
+      await _stopTriage();
+    }
+  }
+
+  Future<void> _startTriage() async {
+    try {
+      final rootPath = _rootPath ??= (await ref.read(companionFloatStoreProvider)()).root.absolute.path;
+      if (_closed) return;
+      // Same owner instance as any visit: the provider is keyed by the
+      // absolute root path, and the visit's readMemory() uses exactly this
+      // key, so the host and the visit share one memory database.
+      final owner = _owner ??= await ref.read(companionMemoryOwnerProvider(rootPath).future);
+      if (_closed) return;
+      final model = CompanionNoticeModel(
+        owner: owner,
+        client: () => ref.read(companionLightClientProvider)(),
+        apiKey: () => ref.read(settingsProvider).apiKey,
+        // Visit-independent profile: no character, no moves. The name still
+        // comes from the user's setting; the persona part uses its default
+        // (whale girl, the bundled default character). Triage only needs a
+        // system prompt, not a persona.
+        profile: () {
+          final persona = ref.read(companionPersonaProvider);
+          return CompanionContextProfile(
+            persona: persona.custom,
+            name: ref.read(companionNameProvider) ?? '',
+            callMe: persona.callMe,
+            moves: '',
+          );
+        },
+        defaultPersona: () => companionPersonaPart(name: ref.read(companionNameProvider)),
+        onUsage: (usage) {
+          if (!ref.mounted) return;
+          final input = usage.reportedInputTokens;
+          if (input != null || usage.outputTokens != null) {
+            ref.read(usageStatsProvider.notifier).tokens(input ?? 0, usage.outputTokens ?? 0);
+          }
+        },
+        onUsageSettled: (usage, {required partial}) {
+          if (ref.mounted) {
+            ref.read(usageStatsProvider.notifier).tokenUsage(UsageTokenSource.companion, usage, partial: partial);
+          }
+        },
+      );
+      _triage = CompanionNoticeTriage(
+        channel: channel,
+        rate: CompanionNoticeRate.open(rootPath),
+        model: model,
+        deliver: _receive,
+        onFailure: _fail,
+      );
+      _triage!.start();
+    } on Object {
+      _fail('notice_host_start');
+    }
+  }
+
+  Future<void> _stopTriage() async {
+    final triage = _triage;
+    _triage = null;
+    if (triage != null) {
+      await triage.close();
+    }
+  }
+
+  /// Triage delivery (spec §3.1.2). Never throws: a failed memory write only
+  /// records `failure` and never blocks later decisions. Judged/said counts
+  /// stay where they are (triage records judged, the visit records said).
+  void _receive(CompanionNoticeDecision decision) {
+    if (_closed) return;
+    final owner = _owner;
+    if (decision.action == CompanionNoticeAction.remember && owner != null) {
+      try {
+        final saved = owner.store.rememberNoticeFull(
+          eventId: decision.eventId,
+          notificationKey: decision.key,
+          packageName: decision.pkg,
+          appName: decision.appName,
+          text: decision.text,
+          observedAtMs: decision.atMs,
+          personId: decision.personId,
+          expectedControlRevision: owner.store.archive['control_revision'] as int,
+        );
+        if (saved != null) owner.changed();
+      } on Object {
+        _fail('notice_memory');
+      }
+    }
+    // Every decision goes to the shared feed as its full body
+    // (`sourceText`); the model's short text is kept as the display summary
+    // for say decisions only.
+    SharedContextFeed.instance.recordNotice(
+      SharedNotice(
+        eventId: decision.eventId,
+        pkg: decision.pkg,
+        appName: decision.appName,
+        text: decision.sourceText,
+        summary: decision.action == CompanionNoticeAction.say ? decision.text : null,
+        atMs: decision.atMs,
+        level: decision.level,
+        action: decision.action,
+        personId: decision.personId,
+      ),
+    );
+    if (decision.action == CompanionNoticeAction.say) {
+      // No live visit: not an error, the decision stays in the feed and any
+      // session sees it in the next snapshot.
+      agent.deliverNoticeDecision(decision);
+    }
+  }
+
+  void _onFeedRevision(int _) {
+    if (_closed) return;
+    _snapshotTimer?.cancel();
+    _snapshotTimer = Timer(const Duration(seconds: 5), () => unawaited(_flush()));
+  }
+
+  Future<void> _flush() async {
+    if (_closed) return;
+    await _flushSnapshot();
+    if (_closed) return;
+    await _maybeRememberScreen();
+  }
+
+  Future<void> _flushSnapshot() async {
+    final client = ref.read(activeConnectionProvider).value?.client;
+    if (client == null) return;
+    final snapshot = SharedContextFeed.instance.snapshotJson(nowMs: DateTime.now().millisecondsSinceEpoch);
+    final result = await const SnapshotWriter().write(client, snapshot);
+    if (result.errors.isNotEmpty) _fail('notice_snapshot_write');
+  }
+
+  /// Screen memory (§4.2). Only runs when a classification exists (which
+  /// needs a live visit); without one the text still reaches the feed and the
+  /// snapshot, just not the memory store. Throttled: same app + scene within
+  /// 10 minutes, or low salience with an unchanged text prefix, is skipped.
+  Future<void> _maybeRememberScreen() async {
+    final owner = _owner;
+    if (owner == null || _closed) return;
+    if (!PersonalAssistantSettings.instance.screenMemory) return;
+    final screen = SharedContextFeed.instance.screen;
+    if (screen == null) return;
+    final salience = screen.salience;
+    final scene = screen.scene;
+    if (salience == null || scene == null || scene.isEmpty) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (screen.app == _lastScreenApp && scene == _lastScreenScene && nowMs - _lastScreenAtMs < 600000) return;
+    final prefix = String.fromCharCodes(screen.text.trim().runes.take(200));
+    if (salience < 0.5 && prefix == _lastScreenPrefix) return;
+    try {
+      final saved = owner.store.rememberScreen(
+        eventId: screenEventId(screen.app, screen.text),
+        packageName: screen.app,
+        // The screen sample carries only a package name; there is no
+        // display-name lookup on this path yet, so the package name stands
+        // in for the app name.
+        appName: screen.app,
+        text: screen.text,
+        scene: scene,
+        observedAtMs: screen.observedAtMs,
+        expectedControlRevision: owner.store.archive['control_revision'] as int,
+      );
+      if (saved != null) {
+        owner.changed();
+        _lastScreenApp = screen.app;
+        _lastScreenScene = scene;
+        _lastScreenAtMs = screen.observedAtMs;
+        _lastScreenPrefix = prefix;
+      }
+    } on Object {
+      _fail('screen_memory');
+    }
+  }
+}
