@@ -71,6 +71,79 @@ extension CompanionNoticeStore on CompanionMemoryStore {
     });
   }
 
+  /// B (full-text) entry point. Unlike [rememberNotice], this stores the
+  /// complete notification text (up to 4000 runes) and does not reject
+  /// sensitive topics: the user explicitly chose notification bodies as a
+  /// memory source. The secret check (verification codes, passwords, OTPs)
+  /// is kept. Only [CompanionNoticeHost] calls this; the companion's own
+  /// path keeps using [rememberNotice] with its original limits.
+  MemoryRow? rememberNoticeFull({
+    required String eventId,
+    required String notificationKey,
+    required String packageName,
+    required String appName,
+    required String text,
+    required int observedAtMs,
+    required int expectedControlRevision,
+    String? personId,
+  }) {
+    _noticeIdentity(eventId);
+    _noticeIdentity(notificationKey);
+    if (personId != null) _noticeIdentity(personId);
+    _messageText(text);
+    if (packageName.isEmpty ||
+        packageName.length > 255 ||
+        appName.trim().isEmpty ||
+        appName.runes.length > 100 ||
+        text.runes.length > 4000 ||
+        companionNoticeContainsSecret(text)) {
+      throw const DshRemoteException('companion/notice-invalid', 'Invalid notice text', {'status': 400});
+    }
+    return _transaction(() {
+      final at = _checkedNow();
+      if (archive['control_revision'] != expectedControlRevision) throw _conflict;
+      if (observedAtMs < 0 || observedAtMs > at || at - observedAtMs >= _noticeLifetimeMs) return null;
+      if (noticeSuppressed(eventId)) return null;
+      final existing = _db.select('SELECT card_id FROM memory_notice_sources WHERE event_id=?', [eventId]);
+      if (existing.isNotEmpty) return null;
+      final id = _createId();
+      final topic = _createId();
+      _db.execute('INSERT INTO memory_topics(id) VALUES(?)', [topic]);
+      _db.execute(
+        '''
+        INSERT INTO memory_cards(id,row_rev,kind,text,keywords,pinned,scope,eligible,status,manual,
+          topic_id,source_at_ms,created_at_ms,updated_at_ms,expires_at_ms,cleanup_history_complete,
+          collection,maintenance_row_rev)
+        VALUES(?,1,'episode',?, ?,0,'real',1,'current',0,?,?,?,?,?,1,'recent',1)
+      ''',
+        [
+          id,
+          text,
+          jsonEncode([text]),
+          topic,
+          observedAtMs,
+          at,
+          at,
+          observedAtMs + _noticeLifetimeMs,
+        ],
+      );
+      _db.execute(
+        '''
+        INSERT INTO memory_notice_sources(card_id,event_id,notification_key,package_name,app_name,observed_at_ms,person_id)
+        VALUES(?,?,?,?,?,?,?)
+      ''',
+        [id, eventId, notificationKey, packageName, appName, observedAtMs, personId],
+      );
+      _bumpMemory();
+      return _card(
+        _db.select(
+          'SELECT c.*,t.mode AS topic_mode FROM memory_cards c JOIN memory_topics t ON t.id=c.topic_id WHERE c.id=?',
+          [id],
+        ).single,
+      );
+    });
+  }
+
   bool noticeSuppressed(String eventId) =>
       _db.select('SELECT 1 FROM memory_notice_tombstones WHERE event_id=?', [eventId]).isNotEmpty;
 
@@ -83,6 +156,13 @@ extension CompanionNoticeStore on CompanionMemoryStore {
       final ids = _db.select('SELECT card_id FROM memory_notice_sources WHERE event_id=?', [eventId]);
       if (ids.isNotEmpty) {
         _deleteCards({for (final row in ids) row['card_id'] as String});
+        _bumpMemory();
+      }
+      // Screen cards are filed under memory_screen_sources, not
+      // memory_notice_sources; dismissing one must delete it too.
+      final screenIds = _db.select('SELECT card_id FROM memory_screen_sources WHERE event_id=?', [eventId]);
+      if (screenIds.isNotEmpty) {
+        _deleteCards({for (final row in screenIds) row['card_id'] as String});
         _bumpMemory();
       }
       _bumpControl();
@@ -110,23 +190,54 @@ extension CompanionNoticeStore on CompanionMemoryStore {
   ];
 
   MemoryRow _noticeSource(String cardId) {
-    final row = _db.select('SELECT * FROM memory_notice_sources WHERE card_id=?', [cardId]).single;
+    final noticeRows = _db.select('SELECT * FROM memory_notice_sources WHERE card_id=?', [cardId]);
+    if (noticeRows.isNotEmpty) {
+      final row = noticeRows.single;
+      return {
+        'kind': 'notice',
+        'package': row['package_name'],
+        'app': row['app_name'],
+        'observed_at_ms': row['observed_at_ms'],
+        'user_confirmed': false,
+      };
+    }
+    // Screen cards live in memory_screen_sources, not memory_notice_sources.
+    // _card calls this for every 'recent' card, so a missing row must not throw.
+    final screenRows = _db.select('SELECT * FROM memory_screen_sources WHERE card_id=?', [cardId]);
+    if (screenRows.isNotEmpty) {
+      final row = screenRows.single;
+      return {
+        'kind': 'screen',
+        'package': row['package_name'],
+        'app': row['app_name'],
+        'observed_at_ms': row['observed_at_ms'],
+        'scene': row['scene'],
+        'user_confirmed': false,
+      };
+    }
     return {
-      'kind': 'notice',
-      'package': row['package_name'],
-      'app': row['app_name'],
-      'observed_at_ms': row['observed_at_ms'],
+      'kind': 'unknown',
+      'observed_at_ms': 0,
       'user_confirmed': false,
     };
   }
 
-  void _forgetNoticeCard(String cardId) => _db.execute(
-    '''
-    INSERT OR IGNORE INTO memory_notice_tombstones(event_id)
-    SELECT event_id FROM memory_notice_sources WHERE card_id=?
-  ''',
-    [cardId],
-  );
+  void _forgetNoticeCard(String cardId) {
+    _db.execute(
+      '''
+      INSERT OR IGNORE INTO memory_notice_tombstones(event_id)
+      SELECT event_id FROM memory_notice_sources WHERE card_id=?
+    ''',
+      [cardId],
+    );
+    _db.execute(
+      '''
+      INSERT OR IGNORE INTO memory_notice_tombstones(event_id)
+      SELECT event_id FROM memory_screen_sources WHERE card_id=?
+    ''',
+      [cardId],
+    );
+  }
 
   /// Called in the shared initiative reservation transaction, before writing
   /// any spend. A notice debit is a normal signal debit with these extra gates.
