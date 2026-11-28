@@ -83,6 +83,9 @@ class CompanionNoticeHost extends ChangeNotifier {
     if (ref.read(operatingSystemProvider) != 'android') return;
     _feedSub = SharedContextFeed.instance.revisions.listen((_) => _onFeedRevision());
     PersonalAssistantSettings.instance.addListener(_onSettingsChanged);
+    // Load the memory owner up front, independent of the bridge toggle:
+    // screen memory needs it even when the bridge is off (§3.1).
+    await _ensureOwner();
     await _applyBridgeToggle();
   }
 
@@ -118,15 +121,30 @@ class CompanionNoticeHost extends ChangeNotifier {
     }
   }
 
-  Future<void> _startTriage() async {
+  /// Loads the shared memory owner independently of the notice bridge
+  /// (§3.1). Screen memory needs the owner even when the bridge is off, so
+  /// this must not live inside `_startTriage`. Returns null when closed or
+  /// when the owner cannot be opened (a retry happens on the next call).
+  Future<CompanionMemoryOwner?> _ensureOwner() async {
+    if (_closed) return null;
     try {
       final rootPath = _rootPath ??= (await ref.read(companionFloatStoreProvider)()).root.absolute.path;
-      if (_closed) return;
+      if (_closed) return null;
       // Same owner instance as any visit: the provider is keyed by the
       // absolute root path, and the visit's readMemory() uses exactly this
       // key, so the host and the visit share one memory database.
-      final owner = _owner ??= await ref.read(companionMemoryOwnerProvider(rootPath).future);
-      if (_closed) return;
+      return _owner ??= await ref.read(companionMemoryOwnerProvider(rootPath).future);
+    } on Object {
+      _fail('notice_host_owner');
+      return null;
+    }
+  }
+
+  Future<void> _startTriage() async {
+    try {
+      final owner = await _ensureOwner();
+      if (owner == null || _closed) return;
+      final rootPath = _rootPath!;
       final model = CompanionNoticeModel(
         owner: owner,
         client: () => ref.read(companionLightClientProvider)(),
@@ -239,8 +257,12 @@ class CompanionNoticeHost extends ChangeNotifier {
   }
 
   Future<void> _flushSnapshot() async {
-    final client = ref.read(activeConnectionProvider).value?.client;
-    if (client == null) return;
+    final connection = ref.read(activeConnectionProvider).value;
+    // Snapshot files are written through the local rootfs mapping; a remote
+    // (SSH/relay) session's cwd lives on the remote host, so there is
+    // nothing correct to write here. Skip until a carrier upload exists.
+    if (connection == null || !connection.isLocal) return;
+    final client = connection.client;
     final snapshot = SharedContextFeed.instance.snapshotJson(nowMs: DateTime.now().millisecondsSinceEpoch);
     final result = await const SnapshotWriter().write(client, snapshot);
     if (result.errors.isNotEmpty) _fail('notice_snapshot_write');
@@ -251,7 +273,7 @@ class CompanionNoticeHost extends ChangeNotifier {
   /// snapshot, just not the memory store. Throttled: same app + scene within
   /// 10 minutes, or low salience with an unchanged text prefix, is skipped.
   Future<void> _maybeRememberScreen() async {
-    final owner = _owner;
+    final owner = await _ensureOwner();
     if (owner == null || _closed) return;
     if (!PersonalAssistantSettings.instance.screenMemory) return;
     final screen = SharedContextFeed.instance.screen;
@@ -288,3 +310,4 @@ class CompanionNoticeHost extends ChangeNotifier {
     }
   }
 }
+
