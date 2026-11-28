@@ -186,6 +186,7 @@ class CompanionAgentModelRequest {
     String? model,
     String? provider,
     String? protocol,
+    Map<String, String>? headers,
   }) async {
     this.client = client;
     CompanionAgentMessage? message;
@@ -201,6 +202,7 @@ class CompanionAgentModelRequest {
         model: model,
         provider: provider,
         protocol: protocol,
+        headers: headers,
         onMessage: (value) => message = value,
         onSent: onSent,
         onUsage: onUsage,

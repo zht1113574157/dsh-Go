@@ -328,6 +328,7 @@ Stream<String> streamCompanionReply({
   String? model,
   String? provider,
   String? protocol,
+  Map<String, String>? headers,
   void Function()? onSent,
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
@@ -347,6 +348,7 @@ Stream<String> streamCompanionReply({
     model: model,
     provider: provider,
     protocol: protocol,
+    headers: headers,
     onSent: onSent,
     onUsage: onUsage,
     onUsageSettled: onUsageSettled,
@@ -368,6 +370,7 @@ Stream<String> streamCompanionAgentReply({
   String? model,
   String? provider,
   String? protocol,
+  Map<String, String>? headers,
   void Function()? onSent,
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
@@ -386,6 +389,7 @@ Stream<String> streamCompanionAgentReply({
     model: model,
     provider: provider,
     protocol: protocol,
+    headers: headers,
     onSent: onSent,
     onUsage: onUsage,
     onUsageSettled: onUsageSettled,
@@ -423,6 +427,7 @@ Stream<String> _streamCompanionMessage({
   String? model,
   String? provider,
   String? protocol,
+  Map<String, String>? headers,
   void Function()? onSent,
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
@@ -440,6 +445,7 @@ Stream<String> _streamCompanionMessage({
       endpoint: endpoint,
       model: model,
       provider: provider,
+      headers: headers,
       onSent: onSent,
       onUsage: onUsage,
       onUsageSettled: onUsageSettled,
@@ -453,6 +459,7 @@ Stream<String> _streamCompanionMessage({
       'x-api-key': apiKey,
       'anthropic-version': '2023-06-01',
     })
+    ..headers.addAll(headers ?? {})
     ..body = jsonEncode(
       companionAgentRequestBody(system: system, messages: messages, tools: tools, maxTokens: maxTokens, model: model),
     );
@@ -609,6 +616,7 @@ Stream<String> _streamCompanionOpenAiMessage({
   String? endpoint,
   String? model,
   String? provider,
+  Map<String, String>? headers,
   void Function()? onSent,
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
@@ -619,6 +627,7 @@ Stream<String> _streamCompanionOpenAiMessage({
       'accept': 'text/event-stream',
       'authorization': 'Bearer $apiKey',
     })
+    ..headers.addAll(headers ?? {})
     ..body = jsonEncode({
       'model': model ?? companionLightModel,
       'stream': true,

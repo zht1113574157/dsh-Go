@@ -151,6 +151,7 @@ class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
     model: _route?.model,
     provider: _route?.provider,
     protocol: _route?.protocol,
+    headers: _route?.headers,
   );
 
   @override
@@ -181,6 +182,7 @@ class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
         model: _route?.model,
         provider: _route?.provider,
         protocol: _route?.protocol,
+        headers: _route?.headers,
         onSent: () {
           onSent();
           sent = true;

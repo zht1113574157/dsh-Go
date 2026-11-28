@@ -24,7 +24,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../state/android_features.dart';
 import '../state/companion_agent_state.dart'; // NB: companion_agent_state.dart imports this file; the cycle is lazy-only (provider factories + method bodies), no top-level init crosses it.
-import '../state/models_state.dart' show modelSelectionScopeProvider;
+import '../state/models_state.dart' show modelSelectionScopeProvider, pendingModelProvider;
+import '../state/providers_state.dart;
 import '../state/connection_state.dart';
 import '../state/settings_state.dart';
 import '../usage/usage_stats.dart';
@@ -64,6 +65,12 @@ class CompanionNoticeHost extends ChangeNotifier {
   CompanionScreenObserver? _screen;
   ProviderSubscription<Object>? _screenRoute;
   ProviderSubscription<bool>? _powerSub;
+  // Route-input watch (P5): the provider list, the pending model pick,
+  // and the companion sessions (whose stored model follows the room's
+  // current selection) can all change after startup.
+  ProviderSubscription<AsyncValue<ProvidersSnapshot?>>? _routeProvidersSub;
+  ProviderSubscription<ModelSelection?>? _routeModelSub;
+  ProviderSubscription<Map<String, CompanionBinding>>? _routeSessionsSub;
   StreamSubscription<int>? _feedSub;
   Timer? _snapshotTimer;
   Future<void> _toggleChain = Future.value();
@@ -99,6 +106,11 @@ class CompanionNoticeHost extends ChangeNotifier {
     // Load the memory owner up front, independent of the bridge toggle:
     // screen memory needs it even when the bridge is off (§3.1).
     await _ensureOwner();
+    // Publish the route up front so the light client uses the custom
+    // provider even when the bridge is off, and re-resolve it when the
+    // provider list or the selected model changes.
+    await _resolveAndPublishRoute();
+    _watchRouteInputs();
     await _applyBridgeToggle();
     _applyScreenToggle();
   }
@@ -111,6 +123,7 @@ class CompanionNoticeHost extends ChangeNotifier {
     await _feedSub?.cancel();
     _feedSub = null;
     PersonalAssistantSettings.instance.removeListener(_onSettingsChanged);
+    _unwatchRouteInputs();
     await _stopTriage();
     _stopScreen();
     _owner = null;
@@ -185,6 +198,77 @@ class CompanionNoticeHost extends ChangeNotifier {
     }
   }
 
+  /// Resolves the custom-provider route and publishes it for the whole
+  /// light client. Runs at startup (so the light client uses the custom
+  /// provider even when the bridge is off) and whenever a route input
+  /// changes. Returns the resolved route (null = DeepSeek fallback).
+  Future<CompanionNoticeRoute?> _resolveAndPublishRoute() async {
+    final route = await resolveCompanionNoticeRoute(ref);
+    if (!_closed) {
+      ref.read(companionNoticeRouteProvider.notifier).set(route);
+    }
+    return route;
+  }
+
+  void _watchRouteInputs() {
+    _routeProvidersSub ??= ref.listen(customProvidersProvider, (_, _) => _refreshRoute());
+    _routeModelSub ??= ref.listen(pendingModelProvider, (_, _) => _refreshRoute());
+    _routeSessionsSub ??= ref.listen(companionSessionsProvider, (_, _) => _refreshRoute());
+  }
+
+  void _unwatchRouteInputs() {
+    _routeProvidersSub?.close();
+    _routeProvidersSub = null;
+    _routeModelSub?.close();
+    _routeModelSub = null;
+    _routeSessionsSub?.close();
+    _routeSessionsSub = null;
+  }
+
+  /// Re-resolves the route when a route input changes, serialized with the
+  /// bridge toggle chain so a refresh cannot overlap a start/stop.
+  Future<void> _refreshRoute() {
+    if (_closed) return Future.value();
+    _toggleChain = _toggleChain.then((_) => _refreshRouteNow());
+    return _toggleChain;
+  }
+
+  Future<void> _refreshRouteNow() async {
+    if (_closed) return;
+    final prev = ref.read(companionNoticeRouteProvider);
+    final route = await _resolveAndPublishRoute();
+    if (_closed) return;
+    if (!PersonalAssistantSettings.instance.noticeBridge) return;
+    if (_triage == null) {
+      // Bridge is on but the triage never started (the route was null at
+      // startup and a provider appeared later).
+      await _startTriage();
+      return;
+    }
+    if (_sameRoute(prev, route)) return;
+    await _stopTriage();
+    await _startTriage();
+  }
+
+  bool _sameRoute(CompanionNoticeRoute? a, CompanionNoticeRoute? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    return a.provider == b.provider &&
+        a.protocol == b.protocol &&
+        a.endpoint == b.endpoint &&
+        a.model == b.model &&
+        a.key == b.key &&
+        _sameHeaders(a.headers, b.headers);
+  }
+
+  bool _sameHeaders(Map<String, String> a, Map<String, String> b) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (b[entry.key] != entry.value) return false;
+    }
+    return true;
+  }
+
   Future<void> _startTriage() async {
     try {
       final owner = await _ensureOwner();
@@ -195,11 +279,7 @@ class CompanionNoticeHost extends ChangeNotifier {
       // otherwise it keeps the DeepSeek settings key, exactly as
       // before. Resolution is best-effort: any failure degrades to
       // the DeepSeek fallback.
-      final route = await resolveCompanionNoticeRoute(ref);
-      // Share the route with the light client (light-mode conversation and
-      // memory extraction), so they use the same custom provider as the
-      // triage instead of the DeepSeek default.
-      ref.read(companionNoticeRouteProvider.notifier).set(route);
+      final route = await _resolveAndPublishRoute();
       final model = CompanionNoticeModel(
         owner: owner,
         client: () => ref.read(companionLightClientProvider)(),
@@ -208,6 +288,7 @@ class CompanionNoticeHost extends ChangeNotifier {
         model: route?.model,
         provider: route?.provider,
         protocol: route?.protocol,
+        headers: route?.headers,
         // Visit-independent profile: no character, no moves. The name still
         // comes from the user's setting; the persona part uses its default
         // (whale girl, the bundled default character). Triage only needs a

@@ -56,6 +56,7 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
     this.model,
     this.provider,
     this.protocol,
+    this.headers,
   });
 
   final CompanionMemoryOwner owner;
@@ -75,6 +76,7 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
   final String? model;
   final String? provider;
   final String? protocol;
+  final Map<String, String>? headers;
   CompanionAgentModelRequest? _active;
 
   static Future<String> _prompt() => rootBundle.loadString('assets/companion/notice_triage.md');
@@ -132,6 +134,7 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
         model: model,
         provider: provider,
         protocol: protocol,
+        headers: headers,
         isCurrent: current,
         onText: (_) {},
         onSent: () {
