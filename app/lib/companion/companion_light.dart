@@ -20,6 +20,10 @@ const companionLightEndpoint = 'https://api.deepseek.com/anthropic/v1/messages';
 /// line comes back as quickly as she would say it.
 const companionLightModel = 'deepseek-flash';
 
+/// The Light default route. The notice triage may pass its own route per
+/// request instead (see companion_notice_route.dart); these constants stay
+/// the default for the companion herself.
+
 /// One verbatim transcript line. Request-only context is assembled separately.
 class CompanionLine {
   const CompanionLine.user(this.text, {this.legacyText}) : fromHer = false;
@@ -320,6 +324,10 @@ Stream<String> streamCompanionReply({
   CompanionTurnContext? context,
   MemorySelection? memory,
   int maxTokens = 800,
+  String? endpoint,
+  String? model,
+  String? provider,
+  String? protocol,
   void Function()? onSent,
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
@@ -335,6 +343,10 @@ Stream<String> streamCompanionReply({
       memory: memory,
     ),
     maxTokens: maxTokens,
+    endpoint: endpoint,
+    model: model,
+    provider: provider,
+    protocol: protocol,
     onSent: onSent,
     onUsage: onUsage,
     onUsageSettled: onUsageSettled,
@@ -352,6 +364,10 @@ Stream<String> streamCompanionAgentReply({
   required List<CompanionAgentTool> tools,
   required void Function(CompanionAgentMessage) onMessage,
   int maxTokens = 800,
+  String? endpoint,
+  String? model,
+  String? provider,
+  String? protocol,
   void Function()? onSent,
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
@@ -366,6 +382,10 @@ Stream<String> streamCompanionAgentReply({
     collector: _CompanionAgentMessageBuilder(),
     onMessage: onMessage,
     maxTokens: maxTokens,
+    endpoint: endpoint,
+    model: model,
+    provider: provider,
+    protocol: protocol,
     onSent: onSent,
     onUsage: onUsage,
     onUsageSettled: onUsageSettled,
@@ -379,8 +399,9 @@ Map<String, Object?> companionAgentRequestBody({
   required List<Map<String, Object?>> messages,
   List<CompanionAgentTool> tools = const [],
   int maxTokens = 800,
+  String? model,
 }) => {
-  'model': companionLightModel,
+  'model': model ?? companionLightModel,
   'stream': true,
   'max_tokens': maxTokens,
   'thinking': {'type': 'disabled'},
@@ -398,11 +419,34 @@ Stream<String> _streamCompanionMessage({
   _CompanionAgentMessageBuilder? collector,
   void Function(CompanionAgentMessage)? onMessage,
   int maxTokens = 800,
+  String? endpoint,
+  String? model,
+  String? provider,
+  String? protocol,
   void Function()? onSent,
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
 }) async* {
-  final request = http.Request('POST', Uri.parse(companionLightEndpoint))
+  // A custom provider speaking OpenAI takes the Chat Completions wire;
+  // anything else keeps the Anthropic Messages wire below.
+  if (protocol == 'openai') {
+    yield* _streamCompanionOpenAiMessage(
+      client: client,
+      apiKey: apiKey,
+      system: system,
+      messages: messages,
+      onMessage: onMessage,
+      maxTokens: maxTokens,
+      endpoint: endpoint,
+      model: model,
+      provider: provider,
+      onSent: onSent,
+      onUsage: onUsage,
+      onUsageSettled: onUsageSettled,
+    );
+    return;
+  }
+  final request = http.Request('POST', Uri.parse(endpoint ?? companionLightEndpoint))
     ..headers.addAll({
       'content-type': 'application/json',
       'accept': 'text/event-stream',
@@ -410,7 +454,7 @@ Stream<String> _streamCompanionMessage({
       'anthropic-version': '2023-06-01',
     })
     ..body = jsonEncode(
-      companionAgentRequestBody(system: system, messages: messages, tools: tools, maxTokens: maxTokens),
+      companionAgentRequestBody(system: system, messages: messages, tools: tools, maxTokens: maxTokens, model: model),
     );
   Map<String, Object?>? startUsage;
   Map<String, Object?>? finalUsage;
@@ -526,8 +570,8 @@ Stream<String> _streamCompanionMessage({
     // DeepSeek's final message_delta.usage is cumulative. Do not add the
     // initial values, take maxima, or fill absent final fields from the start.
     final usage = CompanionUsage(
-      provider: 'deepseek',
-      model: companionLightModel,
+      provider: provider ?? 'deepseek',
+      model: model ?? companionLightModel,
       startUsage: startUsage,
       finalUsage: finalUsage,
       startEvent: startUsage == null ? null : 'message_start',
@@ -537,6 +581,167 @@ Stream<String> _streamCompanionMessage({
       inputCacheRead: tokens('cache_read_input_tokens'),
       inputCacheWrite: tokens('cache_creation_input_tokens'),
       outputTokens: tokens('output_tokens'),
+      stopReason: stopReason,
+      terminal: terminal,
+      complete: complete,
+      httpStatus: httpStatus,
+    );
+    onUsage?.call(usage);
+    onUsageSettled?.call(usage.telemetry, partial: !complete);
+  }
+}
+
+/// The OpenAI Chat Completions wire for a custom provider: the same
+/// stream/receipt shape as [_streamCompanionMessage], but with a Bearer key,
+/// a `messages` body (system first), and `choices[].delta.content` SSE.
+/// `finish_reason` is mapped to the Anthropic stop-reason vocabulary the
+/// triage checks (`stop` -> `end_turn`, `length` -> `max_tokens`,
+/// `tool_calls` -> `tool_use`, `content_filter` -> `refusal`), so callers
+/// need no protocol branch. Tools are not sent: the triage passes none, and
+/// [messages] must be plain role/text pairs (no tool blocks).
+Stream<String> _streamCompanionOpenAiMessage({
+  required http.Client client,
+  required String apiKey,
+  required String system,
+  required List<Map<String, Object?>> messages,
+  void Function(CompanionAgentMessage)? onMessage,
+  int maxTokens = 800,
+  String? endpoint,
+  String? model,
+  String? provider,
+  void Function()? onSent,
+  void Function(CompanionUsage usage)? onUsage,
+  void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
+}) async* {
+  final request = http.Request('POST', Uri.parse(endpoint ?? companionLightEndpoint))
+    ..headers.addAll({
+      'content-type': 'application/json',
+      'accept': 'text/event-stream',
+      'authorization': 'Bearer $apiKey',
+    })
+    ..body = jsonEncode({
+      'model': model ?? companionLightModel,
+      'stream': true,
+      'max_tokens': maxTokens,
+      'stream_options': {'include_usage': true},
+      'messages': [
+        {'role': 'system', 'content': system},
+        ...messages,
+      ],
+    });
+  Map<String, Object?>? finalUsage;
+  String? stopReason;
+  int? httpStatus;
+  var terminal = 'cancelled';
+  var complete = false;
+  final text = StringBuffer();
+  // A failed local receipt reservation must prevent the request from leaving.
+  onSent?.call();
+  try {
+    final response = await client.send(request).timeout(const Duration(seconds: 30));
+    httpStatus = response.statusCode;
+    if (response.statusCode != 200) {
+      terminal = 'http_error';
+      // The status already says what went wrong; the body is only a note, read
+      // for a moment and a few hundred bytes at most.
+      final failure = switch (response.statusCode) {
+        401 || 403 => CompanionLightFailure.badKey,
+        429 => CompanionLightFailure.busy,
+        _ => CompanionLightFailure.server,
+      };
+      throw CompanionLightError(failure, '${response.statusCode} ${await _note(response.stream)}');
+    }
+    final events = response.stream
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        // A reply that stops arriving is a failed one, not a slow one.
+        .timeout(const Duration(seconds: 45));
+    await for (final line in events) {
+      if (!line.startsWith('data:')) continue;
+      final data = line.substring(5).trim();
+      if (data.isEmpty || data == '[DONE]') continue;
+      final Object? event;
+      try {
+        event = jsonDecode(data);
+      } on FormatException {
+        continue;
+      }
+      if (event is! Map) continue;
+      // An error object in the stream.
+      if (event['error'] != null) {
+        terminal = 'provider_error';
+        final error = event['error'];
+        throw CompanionLightError(
+          CompanionLightFailure.server,
+          error is Map ? '${error['message']}' : '$error',
+        );
+      }
+      final choices = event['choices'];
+      if (choices is List && choices.isNotEmpty && choices.first is Map) {
+        final choice = choices.first as Map;
+        final delta = choice['delta'];
+        if (delta is Map && delta['content'] is String && (delta['content'] as String).isNotEmpty) {
+          final piece = delta['content'] as String;
+          text.write(piece);
+          yield piece;
+        }
+        final finish = choice['finish_reason'];
+        if (finish is String) {
+          stopReason = switch (finish) {
+            'stop' => 'end_turn',
+            'length' => 'max_tokens',
+            'tool_calls' => 'tool_use',
+            'content_filter' => 'refusal',
+            _ => finish,
+          };
+        }
+      }
+      if (event['usage'] is Map) {
+        finalUsage = Map<String, Object?>.unmodifiable(event['usage'] as Map);
+      }
+    }
+    // The stream ended: a finish reason means a complete reply.
+    if (stopReason != null) {
+      complete = true;
+      terminal = switch (stopReason) {
+        'max_tokens' => 'max_tokens',
+        'refusal' => 'refusal',
+        _ => 'complete',
+      };
+      if (stopReason != 'max_tokens' && stopReason != 'refusal') {
+        onMessage?.call(CompanionAgentMessage(
+          content: [{'type': 'text', 'text': text.toString()}],
+          stopReason: stopReason,
+        ));
+      }
+    } else {
+      terminal = 'incomplete';
+      throw const CompanionLightError(CompanionLightFailure.network, 'ended before finish_reason');
+    }
+  } on CompanionLightError {
+    rethrow;
+  } on Object catch (error) {
+    terminal = 'network_error';
+    throw CompanionLightError(CompanionLightFailure.network, '$error');
+  } finally {
+    int? tokens(String key) {
+      final value = finalUsage?[key];
+      return value is int && value >= 0 ? value : null;
+    }
+
+    // OpenAI's final chunk usage is cumulative (prompt + completion tokens).
+    final usage = CompanionUsage(
+      provider: provider ?? 'deepseek',
+      model: model ?? companionLightModel,
+      startUsage: null,
+      finalUsage: finalUsage,
+      startEvent: null,
+      finalEvent: finalUsage == null ? null : 'usage',
+      semantics: 'cumulative',
+      inputUncached: tokens('prompt_tokens'),
+      inputCacheRead: null,
+      inputCacheWrite: null,
+      outputTokens: tokens('completion_tokens'),
       stopReason: stopReason,
       terminal: terminal,
       complete: complete,

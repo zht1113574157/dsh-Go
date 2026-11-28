@@ -52,6 +52,10 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
     this.onUsage,
     this.onUsageSettled,
     this.loadPrompt = _prompt,
+    this.endpoint,
+    this.model,
+    this.provider,
+    this.protocol,
   });
 
   final CompanionMemoryOwner owner;
@@ -61,6 +65,16 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
   final void Function(CompanionUsage)? onUsage;
   final void Function(Map<String, Object?>, {required bool partial})? onUsageSettled;
   final Future<String> Function() loadPrompt;
+
+  /// A custom provider route for the classification request. Null means the
+  /// Light default: the official DeepSeek endpoint and model, with the
+  /// settings key. Set by the host from resolveCompanionNoticeRoute.
+  /// [protocol] is 'openai' or 'anthropic'; [provider] is the accounting
+  /// label, e.g. 'custom-siliconflow'.
+  final String? endpoint;
+  final String? model;
+  final String? provider;
+  final String? protocol;
   CompanionAgentModelRequest? _active;
 
   static Future<String> _prompt() => rootBundle.loadString('assets/companion/notice_triage.md');
@@ -95,11 +109,11 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
     final messages = <Map<String, Object?>>[
       {'role': 'user', 'content': companionNoticeInput(batch)},
     ];
-    final body = companionAgentRequestBody(system: system, messages: messages, maxTokens: maxTokens);
+    final body = companionAgentRequestBody(system: system, messages: messages, maxTokens: maxTokens, model: model);
     final id = owner.store.reserveRequest(
       category: 'notice',
-      provider: 'deepseek',
-      model: companionLightModel,
+      provider: provider ?? 'deepseek',
+      model: model ?? companionLightModel,
       inputTokens: estimateCompanionMemoryTokens(jsonEncode(body)),
       outputTokens: maxTokens,
     );
@@ -114,6 +128,10 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
         messages: messages,
         tools: const [],
         maxTokens: maxTokens,
+        endpoint: endpoint,
+        model: model,
+        provider: provider,
+        protocol: protocol,
         isCurrent: current,
         onText: (_) {},
         onSent: () {

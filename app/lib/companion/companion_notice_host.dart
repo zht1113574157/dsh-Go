@@ -37,6 +37,7 @@ import 'companion_notice_channel.dart';
 import 'companion_notice_decision.dart';
 import 'companion_notice_model.dart';
 import 'companion_notice_rate.dart';
+import 'companion_notice_route.dart';
 import 'companion_notice_triage.dart';
 import 'companion_residency.dart';
 import 'companion_screen_observer.dart';
@@ -189,10 +190,20 @@ class CompanionNoticeHost extends ChangeNotifier {
       final owner = await _ensureOwner();
       if (owner == null || _closed) return;
       final rootPath = _rootPath!;
+      // The triage follows a configured custom provider when one
+      // qualifies (route + vault key), in that provider's protocol;
+      // otherwise it keeps the DeepSeek settings key, exactly as
+      // before. Resolution is best-effort: any failure degrades to
+      // the DeepSeek fallback.
+      final route = await resolveCompanionNoticeRoute(ref);
       final model = CompanionNoticeModel(
         owner: owner,
         client: () => ref.read(companionLightClientProvider)(),
-        apiKey: () => ref.read(settingsProvider).apiKey,
+        apiKey: () => route?.key ?? ref.read(settingsProvider).apiKey,
+        endpoint: route?.endpoint,
+        model: route?.model,
+        provider: route?.provider,
+        protocol: route?.protocol,
         // Visit-independent profile: no character, no moves. The name still
         // comes from the user's setting; the persona part uses its default
         // (whale girl, the bundled default character). Triage only needs a
