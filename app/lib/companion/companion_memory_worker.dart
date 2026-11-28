@@ -12,6 +12,7 @@ import 'companion_agent_loop.dart';
 import 'companion_agent_tools.dart';
 import 'companion_light.dart';
 import 'companion_notice_route.dart';
+import 'companion_test_log.dart';
 
 enum CompanionMemoryWork { idle, waiting, configuration, stale, committed, invalid }
 
@@ -196,8 +197,16 @@ class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
       }
       // The production stream emits a receipt for every sent request. A clean
       // end requires message_stop; truncated JSON still goes to the validator.
+      companionTestLog.record(
+        CompanionTestLogKind.memory,
+        '记忆提取成功：$category',
+      );
       return CompanionAuxiliaryReply(text: text.toString(), terminal: receipt!.terminal, complete: receipt!.complete);
     } on CompanionLightError catch (error) {
+      companionTestLog.record(
+        CompanionTestLogKind.error,
+        '记忆提取失败：$category（${error.failure.name}）',
+      );
       throw CompanionAuxiliaryError(
         configuration:
             error.failure == CompanionLightFailure.noKey ||

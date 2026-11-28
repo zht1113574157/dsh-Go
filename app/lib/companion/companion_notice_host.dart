@@ -24,6 +24,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../state/android_features.dart';
 import '../state/companion_agent_state.dart'; // NB: companion_agent_state.dart imports this file; the cycle is lazy-only (provider factories + method bodies), no top-level init crosses it.
+import 'companion_test_log.dart';
 import '../state/models_state.dart' show modelSelectionScopeProvider, pendingModelProvider;
 import '../state/providers_state.dart;
 import '../state/connection_state.dart';
@@ -71,6 +72,7 @@ class CompanionNoticeHost extends ChangeNotifier {
   ProviderSubscription<AsyncValue<ProvidersSnapshot?>>? _routeProvidersSub;
   ProviderSubscription<ModelSelection?>? _routeModelSub;
   ProviderSubscription<Map<String, CompanionBinding>>? _routeSessionsSub;
+  ProviderSubscription<AsyncValue<HostConnection?>>? _connectionSub;
   StreamSubscription<int>? _feedSub;
   Timer? _snapshotTimer;
   Future<void> _toggleChain = Future.value();
@@ -91,6 +93,7 @@ class CompanionNoticeHost extends ChangeNotifier {
   void _fail(String code) {
     if (_failure == code) return;
     _failure = code;
+    companionTestLog.record(CompanionTestLogKind.error, 'host 失败：$code');
     notifyListeners();
   }
 
@@ -101,6 +104,7 @@ class CompanionNoticeHost extends ChangeNotifier {
     if (_closed) return;
     // Notifications only exist on Android (NotificationListenerService).
     if (ref.read(operatingSystemProvider) != 'android') return;
+    companionTestLog.record(CompanionTestLogKind.host, 'host 启动');
     _feedSub = SharedContextFeed.instance.revisions.listen(_onFeedRevision);
     PersonalAssistantSettings.instance.addListener(_onSettingsChanged);
     // Load the memory owner up front, independent of the bridge toggle:
@@ -111,6 +115,7 @@ class CompanionNoticeHost extends ChangeNotifier {
     // provider list or the selected model changes.
     await _resolveAndPublishRoute();
     _watchRouteInputs();
+    _watchConnection();
     await _applyBridgeToggle();
     _applyScreenToggle();
   }
@@ -118,12 +123,14 @@ class CompanionNoticeHost extends ChangeNotifier {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    companionTestLog.record(CompanionTestLogKind.host, 'host 停止');
     _snapshotTimer?.cancel();
     _snapshotTimer = null;
     await _feedSub?.cancel();
     _feedSub = null;
     PersonalAssistantSettings.instance.removeListener(_onSettingsChanged);
     _unwatchRouteInputs();
+    _unwatchConnection();
     await _stopTriage();
     _stopScreen();
     _owner = null;
@@ -216,6 +223,25 @@ class CompanionNoticeHost extends ChangeNotifier {
     _routeSessionsSub ??= ref.listen(companionSessionsProvider, (_, _) => _refreshRoute());
   }
 
+  /// Engine connection is a test-log input: the snapshot only writes when
+  /// local, and full mode needs the engine. Log only transitions.
+  void _watchConnection() {
+    _connectionSub ??= ref.listen(activeConnectionProvider, (prev, next) {
+      final wasLocal = prev?.value?.isLocal;
+      final isLocal = next.value?.isLocal;
+      if (wasLocal == isLocal) return;
+      companionTestLog.record(
+        CompanionTestLogKind.connection,
+        isLocal == null ? '引擎连接断开' : (isLocal ? '引擎已连接（本机）' : '引擎已连接（远程）'),
+      );
+    });
+  }
+
+  void _unwatchConnection() {
+    _connectionSub?.close();
+    _connectionSub = null;
+  }
+
   void _unwatchRouteInputs() {
     _routeProvidersSub?.close();
     _routeProvidersSub = null;
@@ -246,9 +272,16 @@ class CompanionNoticeHost extends ChangeNotifier {
       return;
     }
     if (_sameRoute(prev, route)) return;
+    companionTestLog.record(
+      CompanionTestLogKind.route,
+      'route 变化：${_routeLabel(prev)} → ${_routeLabel(route)}',
+    );
     await _stopTriage();
     await _startTriage();
   }
+
+  String _routeLabel(CompanionNoticeRoute? route) =>
+      route == null ? 'DeepSeek 默认' : '${route.provider}/${route.model}';
 
   bool _sameRoute(CompanionNoticeRoute? a, CompanionNoticeRoute? b) {
     if (identical(a, b)) return true;
@@ -324,6 +357,10 @@ class CompanionNoticeHost extends ChangeNotifier {
         onFailure: _fail,
       );
       _triage!.start();
+      companionTestLog.record(
+        CompanionTestLogKind.host,
+        '分流启动：${route == null ? 'DeepSeek 默认' : '${route.provider}/${route.model}'}',
+      );
     } on Object {
       _fail('notice_host_start');
     }
@@ -333,6 +370,7 @@ class CompanionNoticeHost extends ChangeNotifier {
     final triage = _triage;
     _triage = null;
     if (triage != null) {
+      companionTestLog.record(CompanionTestLogKind.host, '分流停止');
       await triage.close();
     }
   }
@@ -342,6 +380,11 @@ class CompanionNoticeHost extends ChangeNotifier {
   /// stay where they are (triage records judged, the visit records said).
   void _receive(CompanionNoticeDecision decision) {
     if (_closed) return;
+    companionTestLog.record(
+      CompanionTestLogKind.triage,
+      '分流决定：${decision.action.name} ${decision.appName}',
+      detail: decision.sourceText,
+    );
     final owner = _owner;
     if (decision.action == CompanionNoticeAction.remember && owner != null) {
       try {
@@ -355,9 +398,25 @@ class CompanionNoticeHost extends ChangeNotifier {
           personId: decision.personId,
           expectedControlRevision: owner.store.archive['control_revision'] as int,
         );
-        if (saved != null) owner.changed();
+        if (saved != null) {
+          owner.changed();
+          companionTestLog.record(
+            CompanionTestLogKind.memory,
+            '通知记忆已存：${decision.appName}',
+            detail: decision.sourceText,
+          );
+        } else {
+          companionTestLog.record(
+            CompanionTestLogKind.memory,
+            '通知记忆跳过（重复或过期）：${decision.appName}',
+          );
+        }
       } on Object {
         _fail('notice_memory');
+        companionTestLog.record(
+          CompanionTestLogKind.error,
+          '通知记忆写入失败：${decision.appName}',
+        );
       }
     }
     // Every decision goes to the shared feed as its full body
@@ -405,7 +464,18 @@ class CompanionNoticeHost extends ChangeNotifier {
     final client = connection.client;
     final snapshot = SharedContextFeed.instance.snapshotJson(nowMs: DateTime.now().millisecondsSinceEpoch);
     final result = await const SnapshotWriter().write(client, snapshot);
-    if (result.errors.isNotEmpty) _fail('notice_snapshot_write');
+    if (result.errors.isNotEmpty) {
+      _fail('notice_snapshot_write');
+      companionTestLog.record(
+        CompanionTestLogKind.error,
+        '快照写入失败：${result.errors.join(', ')}',
+      );
+    } else {
+      companionTestLog.record(
+        CompanionTestLogKind.host,
+        '快照已写：${snapshot.length} 字节',
+      );
+    }
   }
 
   /// Screen memory (§4.2). Only runs when a classification exists (which
@@ -444,9 +514,23 @@ class CompanionNoticeHost extends ChangeNotifier {
         _lastScreenScene = scene;
         _lastScreenAtMs = screen.observedAtMs;
         _lastScreenPrefix = prefix;
+        companionTestLog.record(
+          CompanionTestLogKind.memory,
+          '屏幕记忆已存：${screen.app}（$scene）',
+          detail: screen.text,
+        );
+      } else {
+        companionTestLog.record(
+          CompanionTestLogKind.memory,
+          '屏幕记忆跳过（重复或过期）：${screen.app}（$scene）',
+        );
       }
     } on Object {
       _fail('screen_memory');
+      companionTestLog.record(
+        CompanionTestLogKind.error,
+        '屏幕记忆写入失败：${screen.app}（$scene）',
+      );
     }
   }
 }

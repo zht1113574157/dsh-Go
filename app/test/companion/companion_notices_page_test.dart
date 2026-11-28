@@ -89,7 +89,7 @@ void main() {
     expect(find.text('会记住'), findsOneWidget);
   });
 
-  testWidgets('the three personal-assistant toggles are shown and write back', (tester) async {
+  testWidgets('the personal-assistant toggles are shown and write back', (tester) async {
     SharedPreferences.setMockInitialValues({});
     PersonalAssistantSettings.instance.resetForTest();
     final notices = _Notices()
@@ -99,14 +99,16 @@ void main() {
       ..said = 1;
     await pump(tester, notices);
 
-    // All three toggles are present and on by default.
+    // All four toggles are present and on by default.
     expect(find.byKey(const ValueKey('personal-assistant-notice-bridge')), findsOneWidget);
     expect(find.byKey(const ValueKey('personal-assistant-screen-context')), findsOneWidget);
     expect(find.byKey(const ValueKey('personal-assistant-screen-memory')), findsOneWidget);
+    expect(find.byKey(const ValueKey('personal-assistant-test-log')), findsOneWidget);
     final assistant = PersonalAssistantSettings.instance;
     expect(assistant.noticeBridge, isTrue);
     expect(assistant.screenContext, isTrue);
     expect(assistant.screenMemory, isTrue);
+    expect(assistant.testLog, isTrue);
 
     // Turning the bridge off writes it back to prefs.
     await tester.tap(find.byKey(const ValueKey('personal-assistant-notice-bridge')));
@@ -120,5 +122,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(assistant.noticeBridge, isTrue);
     expect(prefs.getBool(PersonalAssistantSettings.noticeBridgeKey), isTrue);
+
+    // The test-log toggle writes back too.
+    await tester.tap(find.byKey(const ValueKey('personal-assistant-test-log')));
+    await tester.pumpAndSettle();
+    expect(assistant.testLog, isFalse);
+    expect(prefs.getBool(PersonalAssistantSettings.testLogKey), isFalse);
+
+    // The test-log entry opens the log page (empty log).
+    await tester.tap(find.text('查看运行记录，可导出成文件发给开发者排障'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无日志'), findsOneWidget);
   });
 }

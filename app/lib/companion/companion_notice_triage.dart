@@ -5,6 +5,7 @@ import 'companion_notice_channel.dart';
 import 'companion_notice_decision.dart';
 import 'companion_notice_model.dart';
 import 'companion_notice_rate.dart';
+import 'companion_test_log.dart';
 
 export 'companion_notice_channel.dart';
 export 'companion_notice_decision.dart';
@@ -87,13 +88,20 @@ class CompanionNoticeTriage {
 
   Future<void> _one(int generation) async {
     bool alive() => !_closed && generation == _generation;
-    if (!model.configured) return;
+    if (!model.configured) {
+      companionTestLog.record(CompanionTestLogKind.triage, '分流跳过：模型未配置（没 key）');
+      return;
+    }
     final status = await channel.status();
     if (!alive()) return;
     _epoch = status.epoch;
     if (!status.readable) return;
     final pending = await channel.pending();
     if (!alive() || pending.isEmpty) return;
+    companionTestLog.record(
+      CompanionTestLogKind.triage,
+      '分流看到 ${pending.length} 条待处理通知',
+    );
     final now = _now();
     final at = now.millisecondsSinceEpoch;
     final modelReady = rate.availableAt(now);

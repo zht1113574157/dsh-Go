@@ -13,6 +13,7 @@ import 'package:dsh_client/companion.dart' show MemorySelection;
 import 'package:http/http.dart' as http;
 
 import 'companion_context.dart';
+import 'companion_test_log.dart';
 
 const companionLightEndpoint = 'https://api.deepseek.com/anthropic/v1/messages';
 
@@ -432,6 +433,11 @@ Stream<String> _streamCompanionMessage({
   void Function(CompanionUsage usage)? onUsage,
   void Function(Map<String, Object?> usage, {required bool partial})? onUsageSettled,
 }) async* {
+  companionTestLog.record(
+    CompanionTestLogKind.light,
+    'light 请求：${provider ?? 'deepseek'}/${model ?? companionLightModel}（${protocol ?? 'anthropic'}）',
+    detail: endpoint ?? companionLightEndpoint,
+  );
   // A custom provider speaking OpenAI takes the Chat Completions wire;
   // anything else keeps the Anthropic Messages wire below.
   if (protocol == 'openai') {

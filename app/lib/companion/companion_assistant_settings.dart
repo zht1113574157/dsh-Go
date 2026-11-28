@@ -5,6 +5,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'companion_test_log.dart';
+
 class PersonalAssistantSettings extends ChangeNotifier {
   PersonalAssistantSettings._();
 
@@ -13,12 +15,14 @@ class PersonalAssistantSettings extends ChangeNotifier {
   static const String noticeBridgeKey = 'personal_assistant_notice_bridge';
   static const String screenContextKey = 'personal_assistant_screen_context';
   static const String screenMemoryKey = 'personal_assistant_screen_memory';
+  static const String testLogKey = 'personal_assistant_test_log';
 
   SharedPreferences? _prefs;
   bool _loaded = false;
   bool _noticeBridge = true;
   bool _screenContext = true;
   bool _screenMemory = true;
+  bool _testLog = true;
 
   bool get loaded => _loaded;
 
@@ -36,6 +40,10 @@ class PersonalAssistantSettings extends ChangeNotifier {
   /// memory is "kept" — two different things).
   bool get screenMemory => _screenMemory;
 
+  /// Companion test log (host / route / triage / light / memory / screen).
+  /// Off: nothing is recorded. On in the test build by default.
+  bool get testLog => _testLog;
+
   /// Loads the stored values (defaults are all true). Callers that need the
   /// real values before acting must await this first; until then the getters
   /// return the defaults, which are the shipped values for a fresh install.
@@ -45,6 +53,8 @@ class PersonalAssistantSettings extends ChangeNotifier {
     _noticeBridge = prefs.getBool(noticeBridgeKey) ?? true;
     _screenContext = prefs.getBool(screenContextKey) ?? true;
     _screenMemory = prefs.getBool(screenMemoryKey) ?? true;
+    _testLog = prefs.getBool(testLogKey) ?? true;
+    companionTestLog.enabled = _testLog;
     _loaded = true;
     // The settings page shows defaults until this completes; notify so its
     // ListenableBuilder rebuilds with the stored values.
@@ -61,6 +71,8 @@ class PersonalAssistantSettings extends ChangeNotifier {
     _noticeBridge = true;
     _screenContext = true;
     _screenMemory = true;
+    _testLog = true;
+    companionTestLog.enabled = true;
   }
 
   Future<void> setNoticeBridge(bool value) => _set(noticeBridgeKey, value, (v) => _noticeBridge = v);
@@ -68,6 +80,11 @@ class PersonalAssistantSettings extends ChangeNotifier {
   Future<void> setScreenContext(bool value) => _set(screenContextKey, value, (v) => _screenContext = v);
 
   Future<void> setScreenMemory(bool value) => _set(screenMemoryKey, value, (v) => _screenMemory = v);
+
+  Future<void> setTestLog(bool value) => _set(testLogKey, value, (v) {
+    _testLog = v;
+    companionTestLog.enabled = v;
+  });
 
   Future<void> _set(String key, bool value, void Function(bool) apply) async {
     final prefs = _prefs ??= await SharedPreferences.getInstance();

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'companion_agent.dart';
 import 'companion_screen_pace.dart';
 import 'companion_shared_context.dart';
+import 'companion_test_log.dart';
 
 /// The resident owner holds one instance beside its existing CompanionAgent.
 /// Native state is the settings/pause authority. This object owns no Agent,
@@ -350,6 +351,11 @@ class CompanionScreenObserver {
         captureMethod: sample['capture_method'] as String,
         observedAtMs: sample['observed_at_ms'] as int,
       );
+      companionTestLog.record(
+        CompanionTestLogKind.screen,
+        '屏幕采样：${sample['package_name']}',
+        detail: sample['text'] as String,
+      );
       final reading = CompanionScreenReading.parse(
         await agent.classifyScreen(
           context: context,
@@ -363,6 +369,10 @@ class CompanionScreenObserver {
       // without a live visit there is no classification and the entry keeps
       // nulls. The host's memory write (§4.2) also needs this scene.
       SharedContextFeed.instance.updateScreenReading(scene: reading.scene, mood: reading.mood, salience: reading.salience);
+      companionTestLog.record(
+        CompanionTestLogKind.screen,
+        '屏幕分类：${reading.scene} / ${reading.mood} / 显著度 ${reading.salience}',
+      );
       // This is only a local same-day activity label; no screenshot or source text.
       await _channel.invokeMethod<Object?>('companionScreenState', {'op': 'note', 'scene': reading.scene});
       if (!_enabled || generation != _generation) return;
@@ -400,6 +410,13 @@ class CompanionScreenObserver {
           scene: reading.scene,
         );
         if (shown) _pace.shown(DateTime.now().millisecondsSinceEpoch, reading, quip: true);
+      }
+      if (shown) {
+        companionTestLog.record(
+          CompanionTestLogKind.screen,
+          '屏幕开口：${reading.scene}',
+          detail: reading.quip,
+        );
       }
     } on Object {
       // Physical receipts stay with the Agent. A failed/absent result is not a

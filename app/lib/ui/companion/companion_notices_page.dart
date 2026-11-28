@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../companion/companion_assistant_settings.dart';
 import '../../companion/companion_notice_channel.dart';
+import 'companion_test_log_page.dart';
 import '../../l10n/l10n.dart';
 import '../common/app_sheet.dart';
 import '../common/brief_notice.dart';
@@ -261,6 +262,25 @@ class _CompanionNoticesPageState extends ConsumerState<CompanionNoticesPage> {
                   subtitle: l10n.personalAssistantScreenMemoryHint,
                   value: assistant.screenMemory,
                   onChanged: (on) => unawaited(assistant.setScreenMemory(on)),
+                ),
+                SettingsSwitchTile(
+                  key: const ValueKey('personal-assistant-test-log'),
+                  tinted: false,
+                  title: '测试日志',
+                  subtitle: '记录伙伴功能的运行情况，方便排障；只存本机，不自动上传',
+                  value: assistant.testLog,
+                  onChanged: (on) => unawaited(assistant.setTestLog(on)),
+                ),
+                SettingsTile(
+                  title: '测试日志',
+                  subtitle: '查看运行记录，可导出成文件发给开发者排障',
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const CompanionTestLogPage(),
+                      ),
+                    );
+                  },
                 ),
               ],
             );
