@@ -36,6 +36,18 @@ void main() {
         expectedControlRevision: control ?? store.archive['control_revision']! as int,
       );
 
+  MemoryRow? rememberFull(int event, {int? at, int? control, String text = 'The parcel is ready for pickup.'}) =>
+      store.rememberNoticeFull(
+        eventId: _identity(event),
+        notificationKey: _identity(120),
+        packageName: 'example.delivery',
+        appName: 'Parcel',
+        text: text,
+        observedAtMs: at ?? now,
+        expectedControlRevision: control ?? store.archive['control_revision']! as int,
+        personId: _identity(210),
+      );
+
   void initiative() => store.initializeInitiative({'inviteAtMs': <int>[], 'signalAtMs': <int>[], 'declinedUntilMs': 0});
 
   String? reserve(int event, {int? person, int daily = 10, int gap = 0}) => store.reserveInitiative(
@@ -298,6 +310,43 @@ void main() {
     );
     expect(triage, isNotNull);
     expect(store.requests().singleWhere((row) => row['id'] == triage)['category'], 'notice');
+  });
+
+  test('rememberNoticeFull stores the full source text, not a summary', () {
+    final text = 'Your parcel has arrived at the locker. Pick it up before 9pm. ' * 8;
+    final card = rememberFull(1, text: text)!;
+    expect(card['text'], text);
+    expect(card['collection'], 'recent');
+    expect(card['source'], {
+      'kind': 'notice',
+      'package': 'example.delivery',
+      'app': 'Parcel',
+      'observed_at_ms': now,
+      'user_confirmed': false,
+    });
+    expect(db.select('SELECT * FROM memory_notice_sources').single['event_id'], _identity(1));
+    reopen();
+    expect(store.noticeMemories().single['text'], text);
+  });
+
+  test('rememberNoticeFull rejects text over 4000 runes and text with a secret', () {
+    expect(
+      () => rememberFull(1, text: 'x' * 4001),
+      throwsA(isA<DshRemoteException>().having((e) => e.code, 'code', 'companion/notice-invalid')),
+    );
+    expect(
+      () => rememberFull(2, text: '您的验证码是 123456，请勿泄露'),
+      throwsA(isA<DshRemoteException>().having((e) => e.code, 'code', 'companion/notice-invalid')),
+    );
+    expect(store.noticeMemories(), isEmpty);
+  });
+
+  test('rememberNoticeFull dedups by event id and drops observations older than seven days', () {
+    expect(rememberFull(1), isNotNull);
+    expect(rememberFull(1, text: 'A different paraphrase.'), isNull);
+    expect(rememberFull(2, at: now - 7 * day), isNull);
+    expect(rememberFull(3, at: now + 1), isNull);
+    expect(store.noticeMemories(), hasLength(1));
   });
 
   test('a future v19 file is refused without changing its version', () {

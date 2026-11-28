@@ -51,6 +51,18 @@ class PersonalAssistantSettings extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Resets the singleton to its fresh-install state (all on, prefs not
+  /// loaded). Test-only: the settings are a process-wide singleton, so
+  /// widget tests must reset it between cases or the state leaks.
+  @visibleForTesting
+  void resetForTest() {
+    _prefs = null;
+    _loaded = false;
+    _noticeBridge = true;
+    _screenContext = true;
+    _screenMemory = true;
+  }
+
   Future<void> setNoticeBridge(bool value) => _set(noticeBridgeKey, value, (v) => _noticeBridge = v);
 
   Future<void> setScreenContext(bool value) => _set(screenContextKey, value, (v) => _screenContext = v);
