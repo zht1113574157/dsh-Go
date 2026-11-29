@@ -83,12 +83,14 @@ class CompanionNoticeHost extends ChangeNotifier {
   /// Last failure code, for the agent/debugging. Null when healthy.
   String? get failure => _failure;
 
-  // Screen-memory throttle (§4.2): same app + scene within 10 minutes, or a
-  // low-salience repeat of the same text, is not written twice.
+  // Screen-memory throttle (§4.2): same app + scene within 30 minutes, or
+  // ~80% similar text from the same app, is not written twice.
+  static const int _screenMemoryThrottleMs = 1800000;
+  static const double _screenMemorySimilarityThreshold = 0.8;
   String? _lastScreenApp;
   String? _lastScreenScene;
   int _lastScreenAtMs = 0;
-  String _lastScreenPrefix = '';
+  String _lastScreenText = '';
 
   void _fail(String code) {
     if (_failure == code) return;
@@ -481,7 +483,7 @@ class CompanionNoticeHost extends ChangeNotifier {
   /// Screen memory (§4.2). Only runs when a classification exists (which
   /// needs a live visit); without one the text still reaches the feed and the
   /// snapshot, just not the memory store. Throttled: same app + scene within
-  /// 10 minutes, or low salience with an unchanged text prefix, is skipped.
+  /// 30 minutes, or ~80% similar text from the same app, is skipped.
   Future<void> _maybeRememberScreen() async {
     final owner = await _ensureOwner();
     if (owner == null || _closed) return;
@@ -492,9 +494,18 @@ class CompanionNoticeHost extends ChangeNotifier {
     final scene = screen.scene;
     if (salience == null || scene == null || scene.isEmpty) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (screen.app == _lastScreenApp && scene == _lastScreenScene && nowMs - _lastScreenAtMs < 600000) return;
-    final prefix = String.fromCharCodes(screen.text.trim().runes.take(200));
-    if (salience < 0.5 && prefix == _lastScreenPrefix) return;
+    if (screen.app == _lastScreenApp &&
+        scene == _lastScreenScene &&
+        nowMs - _lastScreenAtMs < _screenMemoryThrottleMs) {
+      return;
+    }
+    // Same app, nearly the same text (scrolling, one new message): the
+    // screen changed, the memory did not. The salience gate is gone on
+    // purpose — a salient repeat is still a repeat.
+    if (screen.app == _lastScreenApp &&
+        screenTextSimilarity(screen.text, _lastScreenText) >= _screenMemorySimilarityThreshold) {
+      return;
+    }
     try {
       final saved = owner.store.rememberScreen(
         eventId: screenEventId(screen.app, screen.text),
@@ -513,7 +524,7 @@ class CompanionNoticeHost extends ChangeNotifier {
         _lastScreenApp = screen.app;
         _lastScreenScene = scene;
         _lastScreenAtMs = screen.observedAtMs;
-        _lastScreenPrefix = prefix;
+        _lastScreenText = screen.text;
         companionTestLog.record(
           CompanionTestLogKind.memory,
           '屏幕记忆已存：${screen.app}（$scene）',

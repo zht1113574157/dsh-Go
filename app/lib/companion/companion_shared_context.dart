@@ -106,6 +106,113 @@ String screenEventId(String pkg, String text) {
   return sha256.convert(utf8.encode(jsonEncode(['screen/$pkg', head]))).toString();
 }
 
+/// Bigram Jaccard similarity between two screen texts, 0.0–1.0. The host
+/// uses it to skip near-duplicate screen memories: scrolling a chat or one
+/// new message must not mint a new memory row. Normalization matches
+/// [screenEventId] (trim, lowercase, whitespace stripped), so the two gates
+/// agree on what "the same text" means.
+double screenTextSimilarity(String a, String b) {
+  String normalize(String s) => s.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+  final na = normalize(a);
+  final nb = normalize(b);
+  if (na.isEmpty || nb.isEmpty) return na.isEmpty && nb.isEmpty ? 1.0 : 0.0;
+  final ra = na.runes.toList();
+  final rb = nb.runes.toList();
+  if (ra.length < 2 || rb.length < 2) return na == nb ? 1.0 : 0.0;
+  Set<int> bigrams(List<int> runes) {
+    final out = <int>{};
+    for (var i = 0; i + 1 < runes.length; i++) {
+      out.add(runes[i] * 0x110000 + runes[i + 1]);
+    }
+    return out;
+  }
+
+  final sa = bigrams(ra);
+  final sb = bigrams(rb);
+  var shared = 0;
+  for (final gram in sa) {
+    if (sb.contains(gram)) shared++;
+  }
+  return shared / (sa.length + sb.length - shared);
+}
+
+/// One-line title for a stored screen text: the first non-empty line, cut
+/// at the last sentence break inside the limit when there is one, else
+/// truncated. A bare app name on the first line is joined with the next
+/// line. Screen text is an accessibility dump, so the first line is usually
+/// the app's own header or the first message. Derived at display time on
+/// purpose: the full text stays the stored record, no migration needed.
+String screenTitle(String text, {int maxRunes = 40}) {
+  String? first;
+  String? second;
+  for (final rawLine in text.split('\n')) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    if (first == null) {
+      first = line;
+    } else {
+      second = line;
+      break;
+    }
+  }
+  if (first == null) return '';
+  var line = first;
+  if (line.runes.length < 4 && second != null) line = '$line $second';
+  if (line.runes.length <= maxRunes) return line;
+  final runes = line.runes.toList();
+  var cut = -1;
+  for (var i = 0; i < maxRunes && i < runes.length; i++) {
+    if ('。！？；，、,;!?'.contains(String.fromCharCode(runes[i]))) cut = i + 1;
+  }
+  // Cut at a sentence break needs no ellipsis; a hard cut does.
+  if (cut > 0) return String.fromCharCodes(runes.take(cut));
+  return '${String.fromCharCodes(runes.take(maxRunes))}…';
+}
+
+/// Display names for screen packages. Storage keeps the package name; only
+/// the list shows the Chinese name. Unknown packages fall back to the
+/// package name itself.
+const Map<String, String> screenAppDisplayNames = {
+  'com.tencent.mm': '微信',
+  'com.tencent.mobileqq': 'QQ',
+  'com.facebook.aura': 'Muse',
+  'com.ss.android.ugc.aweme': '抖音',
+  'com.xingin.xhs': '小红书',
+  'com.smile.gifmaker': '快手',
+  'com.sina.weibo': '微博',
+  'tv.danmaku.bili': '哔哩哔哩',
+  'com.zhihu.android': '知乎',
+  'com.eg.android.AlipayGphone': '支付宝',
+  'com.taobao.taobao': '淘宝',
+  'com.jingdong.app.mall': '京东',
+  'com.android.chrome': 'Chrome',
+  'com.android.settings': '设置',
+  'com.android.systemui': '系统界面',
+  'com.miui.home': '小米桌面',
+  'io.github.ccch1mneyyy.dsh_app': 'DSH Go',
+  'io.github.ccch1mneyyy.dsh_app.test': 'DSH Go 测试',
+};
+
+String screenAppDisplayName(String packageName) => screenAppDisplayNames[packageName] ?? packageName;
+
+/// Chinese label for a screen classification scene. Unknown scenes fall
+/// back to the raw scene string.
+String screenSceneLabel(String scene) => const {
+  'chat': '聊天',
+  'chatting': '聊天',
+  'video': '看视频',
+  'reading': '阅读',
+  'gaming': '游戏',
+  'idle': '闲置',
+  'other': '其他',
+  'shopping': '购物',
+  'music': '听歌',
+  'browsing': '浏览',
+  'working': '工作',
+  'social': '社交',
+  'news': '看新闻',
+}[scene] ?? scene;
+
 String _truncateRunes(String text, int maxRunes) {
   if (text.runes.length <= maxRunes) return text;
   return '${String.fromCharCodes(text.runes.take(maxRunes))}…';
