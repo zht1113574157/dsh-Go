@@ -40,6 +40,13 @@ object SecureSettingsGrant {
 
     fun command(packageName: String): String = "adb shell pm grant $packageName $PERMISSION"
 
+    /** Which package a grant request is for: the caller's own package when the
+     * request names one, else the original app's package. Older clients send
+     * no package; the --side build sends its own, so the grant lands on the
+     * app that asked instead of the original one. */
+    fun packageName(requested: String?): String =
+        requested?.takeIf { it.isNotBlank() } ?: Proto.APP_PACKAGE
+
     /** One grant attempt, retained before a temporary channel is normally closed. */
     enum class Attempt { UNAVAILABLE, DENIED, EXECUTED, FAILED, CANCELLED }
 

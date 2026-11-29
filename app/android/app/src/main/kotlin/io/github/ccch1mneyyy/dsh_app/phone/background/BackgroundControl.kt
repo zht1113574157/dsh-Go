@@ -585,6 +585,7 @@ class BackgroundControl private constructor(context: Context) {
                 if (ch == null) return SecureSettingsGrant.Attempt.UNAVAILABLE
                 val request = Bundle().apply {
                     putString(Proto.OP, Proto.OP_GRANT_SECURE_SETTINGS)
+                    putString(Proto.APP_PACKAGE, app.packageName)
                     putInt(Proto.USER, Process.myUid() / PER_USER_RANGE)
                 }
                 return runCatching {
