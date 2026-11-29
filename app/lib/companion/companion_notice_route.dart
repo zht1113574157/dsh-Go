@@ -153,7 +153,7 @@ CompanionNoticeRoute? _buildRoute(CustomProvider provider, String model, String 
   final protocol = provider.api == ProviderApi.anthropicMessages ? 'anthropic' : 'openai';
   // Normalize first: a baseUrl that already ends with the request path
   // (or with /v1) must not get the path appended a second time.
-  final base = normalizeBaseUrl(provider.baseUrl, provider.api);
+  final base = normalizeBaseUrl(provider.baseUrl, provider.api ?? ProviderApi.openaiCompletions);
   if (base.isEmpty) return null;
   return CompanionNoticeRoute(
     provider: provider.id,

@@ -118,6 +118,8 @@ class _Model implements CompanionNoticeModelTransport {
         pkg: batch.pkg,
         appName: batch.appName,
         text: '稍后取件。',
+        sourceText: batch.items.first.segments.first.text,
+        level: batch.level,
         key: batch.items.first.key,
         eventId: 'event',
         personId: null,

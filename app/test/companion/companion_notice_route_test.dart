@@ -12,6 +12,10 @@ class _FakeVault implements ProviderKeyVault {
   final Map<String, String> keys;
   @override
   Future<Map<String, String>> readAll() async => keys;
+  @override
+  Future<void> write(String id, String key) async {}
+  @override
+  Future<void> delete(String id) async {}
 }
 
 class _FixedPendingModel extends PendingModelController {

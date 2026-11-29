@@ -26,7 +26,7 @@ import '../state/android_features.dart';
 import '../state/companion_agent_state.dart'; // NB: companion_agent_state.dart imports this file; the cycle is lazy-only (provider factories + method bodies), no top-level init crosses it.
 import 'companion_test_log.dart';
 import '../state/models_state.dart' show modelSelectionScopeProvider, pendingModelProvider;
-import '../state/providers_state.dart;
+import '../state/providers_state.dart';
 import '../state/connection_state.dart';
 import '../state/settings_state.dart';
 import '../usage/usage_stats.dart';
