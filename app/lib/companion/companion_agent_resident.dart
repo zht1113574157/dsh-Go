@@ -55,37 +55,13 @@ extension CompanionAgentAmbient on CompanionAgent {
     // Her voice may have taken a while: a line said as one character is never kept as another's.
     if (shown && visitCurrent() && visit.characterId == role) {
       visit.rememberScreenLine(text, place: place, app: app, scene: scene);
-      _recordScreenReply(await visit.openMemory(), role, 'screen-reply:quip:$observedAtMs', text);
     }
     return shown;
   }
 
-  /// The screen reply, as a real line in the main conversation (the light
-  /// session), so it is visible there and reaches memory extraction. The
-  /// reply was already shown; a failed record must not un-show it.
-  void _recordScreenReply(CompanionMemoryOwner owner, String? characterId, String id, String text) {
-    final now = DateTime.now();
-    try {
-      owner.store.submitMessage(
-        id: id,
-        sessionId: owner.store.lightSessionId,
-        role: 'assistant',
-        text: companionWithoutMarks(text),
-        saidAtUtc: now.toUtc().millisecondsSinceEpoch,
-        offsetMinutes: now.timeZoneOffset.inMinutes,
-        characterId: characterId,
-      );
-      owner.changed();
-    } on Object {
-      // Best-effort: the line is already on screen.
-    }
-  }
-
   /// An ephemeral observation is not a user message or a memory proof source.
   /// This uses the same decoder/physical receipt/cancellation implementation,
-  /// with no tool bindings. The reply itself is recorded in the main
-  /// conversation (see _recordScreenReply); the observation is never
-  /// inserted as a user message.
+  /// with no tool bindings and no assistant transcript insertion.
   Future<bool> observeScreen({
     required Map<String, Object?> context,
     required Future<bool> Function() isCurrentObservation,
@@ -250,7 +226,6 @@ extension CompanionAgentAmbient on CompanionAgent {
           app: context['package_name'] as String?,
           scene: context['scene'] as String?,
         );
-        _recordScreenReply(owner, role, 'screen-reply:$id', request.text);
       }
       return shown;
     } on Object {
