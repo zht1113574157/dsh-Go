@@ -15,6 +15,7 @@ import '../state/hosts_state.dart';
 import '../state/phone_state.dart' show phoneChannelProvider;
 import '../state/sessions_state.dart';
 import 'companion_pack.dart' show companionBundledCharacterKey;
+import 'companion_test_log.dart';
 
 /// Full mode's preset, declared in runtime/bridge/dsh-go-bridge/cordis.patch.yml.
 const companionPresetId = 'dsh-go-companion-full';
@@ -217,29 +218,56 @@ class CompanionSessions extends Notifier<Map<String, CompanionBinding>> {
           gone = true;
         }
         checkCurrent();
-        final sameArchive = memoryArchiveId == null ||
-            (existing.memoryArchiveId == memoryArchiveId && existing.memoryControlRevision == memoryControlRevision);
-        if (!startNew && !gone && existing.full && sameArchive && replaceSessionId != existing.sessionId) {
+        // Reuse no longer depends on the memory archive generation: routine
+        // memory-control edits used to bump control_revision and orphan the
+        // live conversation on the next visit. The binding keeps its session
+        // id, so the old messages stay in the same conversation; only the
+        // recorded archive generation moves forward in place.
+        final reuseArchiveId = memoryArchiveId ?? existing.memoryArchiveId;
+        final reuseControlRevision = memoryControlRevision ?? existing.memoryControlRevision;
+        Future<CompanionBinding> reuse({required bool inlinePersona}) async {
+          if (inlinePersona == existing.inlinePersona &&
+              reuseArchiveId == existing.memoryArchiveId &&
+              reuseControlRevision == existing.memoryControlRevision) {
+            return existing;
+          }
+          return await save(
+            CompanionBinding(
+              existing.sessionId,
+              inlinePersona: inlinePersona,
+              model: existing.model,
+              memoryArchiveId: reuseArchiveId,
+              memoryControlRevision: reuseControlRevision,
+            ),
+          );
+        }
+
+        if (!startNew && !gone && existing.full && replaceSessionId != existing.sessionId) {
           // Full bindings normally need only this one existence read. A preset
           // changed on the host must be negotiated again before sending.
           if (!existing.inlinePersona && (projections?.agentPreset == null || projections?.agentPreset == companionPresetId)) {
-            return existing;
+            return await reuse(inlinePersona: existing.inlinePersona);
           }
           final selected = projections?.agentPreset == companionPresetId ||
               await _selectPreset(conn.client, existing.sessionId, checkCurrent);
           checkCurrent();
-          if (selected == !existing.inlinePersona) return existing;
+          if (selected == !existing.inlinePersona) return await reuse(inlinePersona: existing.inlinePersona);
           if (selected) await restoreModel(existing.sessionId, existing.model);
-          final binding = CompanionBinding(
-            existing.sessionId,
-            inlinePersona: !selected,
-            model: existing.model,
-            memoryArchiveId: existing.memoryArchiveId,
-            memoryControlRevision: existing.memoryControlRevision,
-          );
-          return await save(binding);
+          return await reuse(inlinePersona: !selected);
         }
         if (requireSessionId != null) throw retired;
+        // A replacement is about to happen: record why, so the next
+        // diagnosis does not have to guess which condition refused the reuse.
+        companionTestLog.record(
+          CompanionTestLogKind.host,
+          '主对话新建会话：${[
+            if (startNew) '手动清空',
+            if (gone) '旧会话已不在引擎',
+            if (!existing.full) '旧绑定不是完整模式',
+            if (replaceSessionId == existing.sessionId) '调用方指定替换该会话',
+          ].join('、')}',
+          detail: '旧会话 ${existing.sessionId}',
+        );
         if (!gone) {
           try {
             await conn.client.archiveSession(existing.sessionId, stopActivity: false);

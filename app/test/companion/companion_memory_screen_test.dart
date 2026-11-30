@@ -50,7 +50,7 @@ class _Phone {
 
   void manual(String text) {
     store.saveManual(
-      const CompanionMemory(id: '11111111-1111-4111-8111-111111111111', text: text),
+      CompanionMemory(id: '11111111-1111-4111-8111-111111111111', text: text),
       expectedRowRev: null,
       currentValueChange: true,
       realityKnown: true,
