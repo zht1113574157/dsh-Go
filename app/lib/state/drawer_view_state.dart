@@ -16,6 +16,7 @@ import 'package:flutter/widgets.dart' show StringCharacters;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../companion/companion_state.dart';
 import '../l10n/l10n.dart';
 import 'bots_state.dart';
 import 'hosts_state.dart';
@@ -743,9 +744,14 @@ List<DrawerBlock>? watchDrawerBlocks(WidgetRef ref, {DateTime? now}) {
   final scope = ref.watch(drawerScopeProvider);
   if (scope == null) return null;
   final view = ref.watch(drawerViewProvider);
+  // Her main conversation is always pinned first. This is App-side only,
+  // not the engine's pinned list, so the row menu's unpin cannot move it
+  // down; making it a real engine pin is a follow-up if ever wanted.
+  final mainChatId = ref.watch(companionChatIdProvider);
+  final pinnedIds = ref.watch(workspacesProvider.select((s) => s.pinnedSessionIds));
   return drawerBlocks(
     sessions: scope.sessions,
-    pinnedIds: ref.watch(workspacesProvider.select((s) => s.pinnedSessionIds)),
+    pinnedIds: [if (mainChatId != null) mainChatId, ...pinnedIds],
     view: view,
     filter: ref.watch(drawerFilterProvider),
     pending: scope.readOnly ? const {} : ref.watch(pendingInteractionsProvider),

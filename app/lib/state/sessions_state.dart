@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../companion/companion_state.dart';
+import '../l10n/l10n.dart';
 import '../runtime/runtime_state.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
@@ -193,8 +194,12 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     });
     ref.onDispose(_retireArchives);
     // Which conversation is the companion's is read from preferences after
-    // launch: hide it from the drawer as soon as that's known.
+    // launch: hide the others from the drawer as soon as that's known, and
+    // show her main conversation there, pinned at the top.
     ref.listen(companionSessionFilterProvider, (_, _) {
+      if (state.hasValue && !state.isLoading) state = AsyncData(_visible());
+    });
+    ref.listen(companionChatIdProvider, (_, _) {
       if (state.hasValue && !state.isLoading) state = AsyncData(_visible());
     });
     final seq = ++_loadSeq;
@@ -333,8 +338,10 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
 
   List<SessionSummary> _visible() {
     final pendingIds = {for (final pending in _archives) ...pending.ids};
-    // Her conversation lives in 伙伴小屋, not the drawer.
+    // Her other conversations live in 伙伴小屋, not the drawer; her main
+    // conversation shows here, pinned at the top (see watchDrawerBlocks).
     final companion = ref.read(companionSessionFilterProvider);
+    final mainChatId = ref.read(companionChatIdProvider);
     final host = ref.read(activeHostProvider);
     return ref
         .read(readListCacheProvider)
@@ -346,13 +353,23 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
                     !s.isSubagent &&
                     !_archived.contains(s.sessionId) &&
                     !pendingIds.contains(s.sessionId) &&
-                    !companion(host, s.sessionId),
+                    (!companion(host, s.sessionId) || s.sessionId == mainChatId),
               )
+              .map((s) => s.sessionId == mainChatId ? _asMainChat(s) : s)
               .toList()
             ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt)),
           _origin,
         );
   }
+
+  /// Her main conversation, listed under the name 主对话 instead of the
+  /// title the engine gave the session.
+  SessionSummary _asMainChat(SessionSummary s) => s.copyWith(
+    projections: SessionProjections(
+      s.projections.asOfSeq,
+      {...s.projections.values, 'title': appL10n.companionMainConversation},
+    ),
+  );
 
   /// The last `session/list`, with the titles read since ([_readTitles]).
   List<SessionSummary> _rows() => _titles.isEmpty ? _all : [for (final s in _all) _withTitle(s)];

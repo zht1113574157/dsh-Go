@@ -3178,6 +3178,7 @@
     }
   },
   "companionTitle": "伙伴小屋",
+  "companionMainConversation": "主对话",
   "companionEntrySubtitle": "和她待一会儿",
   "companionDefaultName": "她",
   "companionInputHint": "和{name}说点什么",

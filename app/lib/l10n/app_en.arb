@@ -1549,6 +1549,7 @@
   "companionLogOnDevice": "On-device history",
   "companionSessionUsingTool": "Using {tool}",
   "companionTitle": "Companion room",
+  "companionMainConversation": "Main conversation",
   "companionEntrySubtitle": "Spend some time with her",
   "companionDefaultName": "her",
   "companionInputHint": "Say something to {name}",
