@@ -153,7 +153,13 @@ class LocalConnectionController extends AsyncNotifier<HostConnection?> {
     );
     // An Auto default an older app saved keeps DSH's permission presets from
     // starting; it comes out once, with a restart.
-    unawaited(clearAutoDefaultPreset(r.container));
+    // A fresh install has no compat block for custom-siliconflow, so pi-ai
+    // sends the system prompt as developer and SiliconFlow rejects it; the
+    // block is added once, with a restart. Chained after the Auto repair so
+    // the two never read and write the same file at once.
+    unawaited(
+      clearAutoDefaultPreset(r.container).then((_) => ensureSiliconFlowCompat(r.container)),
+    );
 
     return connection;
   }

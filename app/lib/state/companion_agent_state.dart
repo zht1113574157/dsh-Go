@@ -1,10 +1,16 @@
 // Every companion window shares the phone model/tool loop. Full mode resolves
 // each model round through its Host; Light retains the direct phone route.
 
+import 'dart:async';
+
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../companion/companion_agent.dart';
+import '../companion/companion_notice_channel.dart';
+import '../companion/companion_notice_host.dart';
+import '../companion/companion_notice_route.dart';
+import '../companion/companion_screen_observer.dart';
 import '../companion/companion_memory_worker.dart';
 import '../companion/companion_state.dart';
 import '../usage/usage_stats.dart';
@@ -39,8 +45,30 @@ final companionAgentProvider = Provider<CompanionAgent>((ref) {
       }
     },
   );
-  ref.onDispose(agent.dispose);
+  // App-level notification host (spec §3.1.3): triage lives here, not in a
+  // visit, so it runs as long as the app process does. The host is retained
+  // by this onDispose closure and starts once, guarded internally. NOTE: this
+  // only runs when this provider is first read (companion room page,
+  // always-on service). If neither ever runs, the host never starts — see
+  // the startup-coverage note on CompanionNoticeHost.
+  final host = CompanionNoticeHost(ref: ref, channel: ref.read(companionNoticesProvider), agent: agent);
+  unawaited(host.start());
+  ref.onDispose(() {
+    agent.dispose();
+    unawaited(host.close());
+  });
   return agent;
+});
+
+/// The single screen observer, owned App-level. The notice host starts/stops
+/// it by the screen toggles (not the resident owner), and the companion
+/// page's screen sheet reads the same instance for its state. Created here
+/// so both sides share one object; the host controls its lifecycle, this
+/// provider only owns the instance (disposed with the agent provider).
+final companionScreenObserverProvider = Provider<CompanionScreenObserver>((ref) {
+  final observer = CompanionScreenObserver(agent: ref.watch(companionAgentProvider));
+  ref.onDispose(observer.dispose);
+  return observer;
 });
 
 /// Light mode keeps its existing phone transport, including the unset offline default.
@@ -49,6 +77,7 @@ final companionAgentMemoryTransportProvider = Provider<CompanionMemoryTransport>
   return CompanionLightMemoryTransport(
     apiKey: () => ref.read(settingsProvider).apiKey,
     client: () => ref.read(companionLightClientProvider)(),
+    route: () => ref.read(companionNoticeRouteProvider),
   );
 });
 

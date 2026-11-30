@@ -3,6 +3,10 @@ import 'package:sqlite3/sqlite3.dart';
 /// Reconstruct a real previous schema before exercising the production upgrade.
 /// Changing only user_version would leave new columns and hide migration bugs.
 void restoreOldMemorySchema(Database database, int version) {
+  if (version < 18) {
+    // v18 adds memory_screen_sources; a v17 restore must not leave it behind.
+    database.execute('DROP TABLE IF EXISTS memory_screen_sources');
+  }
   if (version < 17) {
     // Rebuild both CHECK constraints and keep the v16 card dependents/triggers intact.
     final triggers = database.select("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='memory_cards'");
@@ -208,3 +212,4 @@ INSERT INTO memory_requests_v16 SELECT * FROM memory_requests;
 DROP TABLE memory_requests;
 ALTER TABLE memory_requests_v16 RENAME TO memory_requests;
 ''';
+

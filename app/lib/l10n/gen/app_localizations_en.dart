@@ -5435,6 +5435,9 @@ class L10nEn extends L10n {
   String get companionTitle => 'Companion room';
 
   @override
+  String get companionMainConversation => 'Main conversation';
+
+  @override
   String get companionEntrySubtitle => 'Spend some time with her';
 
   @override
@@ -7855,10 +7858,34 @@ class L10nEn extends L10n {
 
   @override
   String get companionNoticesFooter =>
-      'Notifications go to the model you set up for her (DeepSeek for now), and only from the apps you pick. The text itself isn\'t kept, only the few notes she makes, which you can see and delete on the memory page; this phone also keeps counts, usage and markers that stop repeats. She doesn\'t look while the phone is locked.';
+      'Notifications go to the model you set up for her (DeepSeek for now), and only from the apps you pick. The notification text reaches every conversation and is kept as memory, which you can see and delete on the memory page; this phone also keeps counts, usage and markers that stop repeats. She doesn\'t look while the phone is locked.';
 
   @override
   String get companionNoticesFailed => 'That didn\'t go through; try again';
+
+  @override
+  String get personalAssistant => 'Personal assistant';
+
+  @override
+  String get personalAssistantNoticeBridge => 'Notification bridge';
+
+  @override
+  String get personalAssistantNoticeBridgeHint =>
+      'Notification text reaches every conversation and is kept as memory; off means nothing is bridged';
+
+  @override
+  String get personalAssistantScreenContext => 'Screen context';
+
+  @override
+  String get personalAssistantScreenContextHint =>
+      'Text on your screen reaches every conversation\'s context; screenshots are never stored';
+
+  @override
+  String get personalAssistantScreenMemory => 'Screen memory';
+
+  @override
+  String get personalAssistantScreenMemoryHint =>
+      'Screen content worth keeping is written to memory, so she understands you better over time';
 
   @override
   String get companionNoticeLevelOff => 'Off';

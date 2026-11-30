@@ -182,6 +182,11 @@ class CompanionAgentModelRequest {
     required void Function(CompanionUsage) onUsage,
     void Function(Map<String, Object?>, {required bool partial})? onUsageSettled,
     int maxTokens = 800,
+    String? endpoint,
+    String? model,
+    String? provider,
+    String? protocol,
+    Map<String, String>? headers,
   }) async {
     this.client = client;
     CompanionAgentMessage? message;
@@ -193,6 +198,11 @@ class CompanionAgentModelRequest {
         messages: messages,
         tools: tools,
         maxTokens: maxTokens,
+        endpoint: endpoint,
+        model: model,
+        provider: provider,
+        protocol: protocol,
+        headers: headers,
         onMessage: (value) => message = value,
         onSent: onSent,
         onUsage: onUsage,

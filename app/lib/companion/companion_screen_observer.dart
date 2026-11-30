@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 
 import 'companion_agent.dart';
 import 'companion_screen_pace.dart';
+import 'companion_shared_context.dart';
+import 'companion_test_log.dart';
 
 /// The resident owner holds one instance beside its existing CompanionAgent.
 /// Native state is the settings/pause authority. This object owns no Agent,
@@ -37,6 +39,11 @@ class CompanionScreenObserver {
   bool _reducedPower = false;
   int _generation = 0;
   String? _inFlightSample;
+  // Sample-log throttle: a sample lands every ~5s, and the log would be
+  // nothing but samples. Log the first sample per package, then at most
+  // one sample summary per minute while the package stays the same.
+  int _lastScreenSampleLogAtMs = 0;
+  String? _lastScreenSamplePkg;
 
   void start() {
     if (_disposed || _active) return;
@@ -338,6 +345,32 @@ class CompanionScreenObserver {
       if (!await _permit('cheap', token) || !_enabled || generation != _generation) return;
       _pace.cheapStarted(now);
       if (!await _valid(token, generation)) return;
+      // Shared context (spec §4.1): the sampled text enters the feed before
+      // classification. No model call, no token cost — just the text that was
+      // already sampled. The toggle gate lives inside recordScreen; the
+      // classification below only adds the scene/mood/salience reading.
+      SharedContextFeed.instance.recordScreen(
+        text: sample['text'] as String,
+        app: sample['package_name'] as String,
+        windowTitle: sample['window_title'] as String?,
+        captureMethod: sample['capture_method'] as String,
+        observedAtMs: sample['observed_at_ms'] as int,
+      );
+      // Summary only: the full accessibility text used to be dumped here
+      // (44 full dumps in six minutes). Package + size + line count says
+      // sampling is alive; the text itself stays in the feed/snapshot.
+      final sampleText = sample['text'] as String;
+      final samplePkg = sample['package_name'] as String;
+      if (samplePkg != _lastScreenSamplePkg || now - _lastScreenSampleLogAtMs >= 60000) {
+        _lastScreenSamplePkg = samplePkg;
+        _lastScreenSampleLogAtMs = now;
+        companionTestLog.record(
+          CompanionTestLogKind.screen,
+          '屏幕采样：$samplePkg',
+          detail:
+              '${sampleText.runes.length} 字 · ${sampleText.split('\n').where((l) => l.trim().isNotEmpty).length} 行',
+        );
+      }
       final reading = CompanionScreenReading.parse(
         await agent.classifyScreen(
           context: context,
@@ -347,6 +380,14 @@ class CompanionScreenObserver {
         ),
       );
       if (reading == null || !await _valid(token, generation)) return;
+      // The classification reading completes the feed entry recorded above;
+      // without a live visit there is no classification and the entry keeps
+      // nulls. The host's memory write (§4.2) also needs this scene.
+      SharedContextFeed.instance.updateScreenReading(scene: reading.scene, mood: reading.mood, salience: reading.salience);
+      companionTestLog.record(
+        CompanionTestLogKind.screen,
+        '屏幕分类：${reading.scene} / ${reading.mood} / 显著度 ${reading.salience}',
+      );
       // This is only a local same-day activity label; no screenshot or source text.
       await _channel.invokeMethod<Object?>('companionScreenState', {'op': 'note', 'scene': reading.scene});
       if (!_enabled || generation != _generation) return;
@@ -384,6 +425,13 @@ class CompanionScreenObserver {
           scene: reading.scene,
         );
         if (shown) _pace.shown(DateTime.now().millisecondsSinceEpoch, reading, quip: true);
+      }
+      if (shown) {
+        companionTestLog.record(
+          CompanionTestLogKind.screen,
+          '屏幕开口：${reading.scene}',
+          detail: reading.quip,
+        );
       }
     } on Object {
       // Physical receipts stay with the Agent. A failed/absent result is not a

@@ -13,6 +13,8 @@ class CompanionNoticeDecision {
     required this.pkg,
     required this.appName,
     required this.text,
+    required this.sourceText,
+    required this.level,
     required this.key,
     required this.eventId,
     required this.personId,
@@ -23,7 +25,14 @@ class CompanionNoticeDecision {
   });
 
   final CompanionNoticeAction action;
+  final CompanionNoticeLevel level;
   final String pkg, appName, text, key, eventId;
+
+  /// The selected segment's original text (the notification body itself).
+  /// For remember, [text] already is this; for say, [text] is the model's
+  /// short utterance and the body only survives here. The shared-context
+  /// feed stores this as the full text.
+  final String sourceText;
   final String? personId;
   final int atMs, epoch, consentEpoch;
   final bool offerReply;
@@ -125,11 +134,12 @@ List<CompanionNoticeDecision> companionNoticeDecisions(
           !text.contains(batch.appName)) {
         continue;
       }
-    } else if (batch.level != CompanionNoticeLevel.remember ||
-        row['sensitive'] != false ||
-        !const {'delivery', 'logistics', 'schedule', 'task'}.contains(row['topic']) ||
-        companionNoticeContainsSensitiveTopic(contents) ||
-        fields.any(companionNoticeContainsSensitiveTopic)) {
+    } else if (batch.level != CompanionNoticeLevel.remember) {
+      // B: the sensitive flag, the topic whitelist and the sensitive-topic
+      // rejection are removed. The level (remember) is now the only gate the
+      // user controls; notification bodies, including health/finance/
+      // relationship topics, are a memory source by the user's explicit choice.
+      // The secret check (verification codes, passwords, OTPs) above is kept.
       continue;
     }
     decisions.add(
@@ -137,7 +147,14 @@ List<CompanionNoticeDecision> companionNoticeDecisions(
         action: say ? CompanionNoticeAction.say : CompanionNoticeAction.remember,
         pkg: batch.pkg,
         appName: batch.appName,
-        text: text.trim(),
+        // B: remember stores the source segment text itself, not the model's
+        // short paraphrase. The model's text is dropped for remember (no
+        // consumer of it exists: feed, snapshot and memory all use the full
+        // text). say keeps the model's text unchanged. Either way the
+        // original body is kept in [sourceText] for the shared-context feed.
+        text: say ? (text as String).trim() : source.text.trim(),
+        sourceText: source.text.trim(),
+        level: batch.level,
         key: item.key,
         eventId: fingerprint('event/${batch.pkg}', _normalized(source.text)),
         personId: source.personId,

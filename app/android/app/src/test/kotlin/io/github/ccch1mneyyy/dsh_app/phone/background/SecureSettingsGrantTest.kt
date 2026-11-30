@@ -56,6 +56,16 @@ class SecureSettingsGrantTest {
         }
     }
 
+    @Test fun aNamedPackageIsGrantedAsIsAndAMissingOneFallsBack() {
+        assertEquals("io.github.ccch1mneyyy.dsh_app.test",
+            SecureSettingsGrant.packageName("io.github.ccch1mneyyy.dsh_app.test"))
+        assertEquals("io.github.ccch1mneyyy.dsh_app",
+            SecureSettingsGrant.packageName("io.github.ccch1mneyyy.dsh_app"))
+        assertEquals(Proto.APP_PACKAGE, SecureSettingsGrant.packageName(null))
+        assertEquals(Proto.APP_PACKAGE, SecureSettingsGrant.packageName(""))
+        assertEquals(Proto.APP_PACKAGE, SecureSettingsGrant.packageName("   "))
+    }
+
     @Test fun cancelledSelectionRetainsItsExistingReason() {
         assertEquals(R.string.background_selection_cancelled,
             SecureSettingsGrant.failureReason(false, SecureSettingsGrant.Attempt.CANCELLED))

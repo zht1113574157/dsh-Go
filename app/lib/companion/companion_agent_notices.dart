@@ -46,8 +46,6 @@ class _VisitNotices {
   final _CompanionAgentVisit visit;
   final CompanionMemoryOwner owner;
   final CompanionNotices channel;
-  CompanionNoticeTriage? _triage;
-  StreamSubscription<int>? _signals;
   CompanionNoticeStatus? _status;
   bool _closed = false;
   int _refresh = 0;
@@ -64,50 +62,16 @@ class _VisitNotices {
   int? get readableEpoch => _status?.readable == true ? _status!.epoch : null;
   List<_PendingNotice> get pending => visit.agent._noticePending;
 
+  // The triage now lives in the app-level CompanionNoticeHost (spec §3.1);
+  // this class only presents decisions the host hands over (receiveFromHost)
+  // and runs the reply/draft flow. `path` is kept for the call site in the
+  // visit; it no longer opens a rate database here.
   Future<void> start(String path) async {
     _shownNotice = null;
     try {
       await visit.ref.read(companionPersonaProvider.notifier).ready;
       if (!current) return;
-      final model = CompanionNoticeModel(
-        owner: owner,
-        client: visit.agent._client,
-        apiKey: () => visit.preparing || visit.agent.running ? '' : visit.agent._apiKey(),
-        profile: () {
-          final persona = visit.ref.read(companionPersonaProvider);
-          return CompanionContextProfile(
-            persona: persona.custom,
-            name: visit.ref.read(companionNameProvider) ?? visit.character.name ?? '',
-            callMe: persona.callMe,
-            moves: visit.moves.rules() ?? '',
-          );
-        },
-        defaultPersona: () => companionPersonaPart(
-          name: visit.ref.read(companionNameProvider) ?? visit.character.name,
-          whale: companionIsWhale(visit.characterSourceKey, visit.character.name),
-        ),
-        onUsage: visit.agent._onUsage,
-        onUsageSettled: visit.agent._onUsageSettled,
-      );
-      _triage = CompanionNoticeTriage(
-        channel: channel,
-        rate: CompanionNoticeRate.open(path),
-        model: model,
-        deliver: _receive,
-        onFailure: _fail,
-        now: () => DateTime.fromMillisecondsSinceEpoch(visit.clock().wallMs),
-      );
-      _signals = channel.signals.listen((epoch) {
-        if (_status?.epoch != epoch) {
-          _status = null;
-          _cancelTicket();
-          interruptReply();
-          if (visit.run?.externalNoticeContent == true) visit.stop();
-        }
-        unawaited(refresh());
-      }, onError: (Object _) => _fail('notice_signal'));
       await refresh();
-      if (current) _triage!.start();
     } on Object {
       if (current) _fail('notice_start');
     }
@@ -155,36 +119,21 @@ class _VisitNotices {
         !owner.store.noticeSuppressed(d.eventId);
   }
 
-  void _receive(CompanionNoticeDecision decision) {
+  /// A say decision from the host (spec §3.1.2). The host already wrote the
+  /// decision to the shared feed and (for remember) to memory; this only
+  /// queues it for presentation. Stale decisions (older than a day) are
+  /// dropped, and a fresh decision clears a stale failure.
+  void receiveFromHost(CompanionNoticeDecision decision) {
     if (!current) return;
     final item = _PendingNotice(decision, visit.characterId, owner.store.archive['control_revision'] as int);
-    if (!_retained(item, maxAgeMs: decision.action == CompanionNoticeAction.remember ? 7 * 86400000 : 86400000)) return;
+    if (!_retained(item, maxAgeMs: 86400000)) return;
     failure = null;
-    if (decision.action == CompanionNoticeAction.remember) {
-      if (_status!.level(decision.pkg) != CompanionNoticeLevel.remember) return;
-      try {
-        final saved = owner.store.rememberNotice(
-          eventId: decision.eventId,
-          notificationKey: decision.key,
-          packageName: decision.pkg,
-          appName: decision.appName,
-          text: decision.text,
-          observedAtMs: decision.atMs,
-          personId: decision.personId,
-          expectedControlRevision: item.controlRevision,
-        );
-        if (saved != null) owner.changed();
-      } on Object {
-        _fail('notice_memory');
-      }
-    } else {
-      pending.removeWhere((p) => p.decision.eventId == decision.eventId);
-      pending.add(item);
-      while (pending.length > 200) {
-        pending.removeAt(0);
-      }
-      offer();
+    pending.removeWhere((p) => p.decision.eventId == decision.eventId);
+    pending.add(item);
+    while (pending.length > 200) {
+      pending.removeAt(0);
     }
+    offer();
   }
 
   /// Long waiting is only a bounded in-memory summary. Each actual render
@@ -267,12 +216,10 @@ class _VisitNotices {
 
   void tick() {
     if (!current) return;
-    _triage?.wake();
     unawaited(refresh());
   }
 
   void invalidate({bool keepReply = false}) {
-    _triage?.invalidate();
     _cancelTicket();
     if (!keepReply) interruptReply();
     pending.removeWhere(
@@ -414,8 +361,5 @@ class _VisitNotices {
     ++_refresh;
     interruptReply();
     _cancelTicket();
-    unawaited(_signals?.cancel());
-    final drain = _triage?.close();
-    if (drain != null) owner.retainReceipt(drain);
   }
 }

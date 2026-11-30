@@ -6,7 +6,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../companion/companion_assistant_settings.dart';
 import '../../companion/companion_notice_channel.dart';
+import 'companion_test_log_page.dart';
 import '../../l10n/l10n.dart';
 import '../common/app_sheet.dart';
 import '../common/brief_notice.dart';
@@ -58,6 +60,9 @@ class _CompanionNoticesPageState extends ConsumerState<CompanionNoticesPage> {
     _lifecycle = AppLifecycleListener(onResume: () => unawaited(_load()));
     _signals = _notices.signals.listen((_) => unawaited(_load()));
     unawaited(_load());
+    // The personal-assistant toggles show shipped defaults until the stored
+    // values load; ensureInitialized notifies and the section below rebuilds.
+    unawaited(PersonalAssistantSettings.instance.ensureInitialized());
   }
 
   @override
@@ -223,6 +228,63 @@ class _CompanionNoticesPageState extends ConsumerState<CompanionNoticesPage> {
                 onTap: _busy ? null : () => unawaited(_change(() => _notices.setEnabled(true))),
               ),
           ],
+        ),
+        // Personal assistant (spec §3.7): notification bridge, screen
+        // context and screen memory. Defaults are all on; changes take
+        // effect immediately through PersonalAssistantSettings.
+        ListenableBuilder(
+          listenable: PersonalAssistantSettings.instance,
+          builder: (context, _) {
+            final assistant = PersonalAssistantSettings.instance;
+            return SettingsSection(
+              title: l10n.personalAssistant,
+              children: [
+                SettingsSwitchTile(
+                  key: const ValueKey('personal-assistant-notice-bridge'),
+                  tinted: false,
+                  title: l10n.personalAssistantNoticeBridge,
+                  subtitle: l10n.personalAssistantNoticeBridgeHint,
+                  value: assistant.noticeBridge,
+                  onChanged: (on) => unawaited(assistant.setNoticeBridge(on)),
+                ),
+                SettingsSwitchTile(
+                  key: const ValueKey('personal-assistant-screen-context'),
+                  tinted: false,
+                  title: l10n.personalAssistantScreenContext,
+                  subtitle: l10n.personalAssistantScreenContextHint,
+                  value: assistant.screenContext,
+                  onChanged: (on) => unawaited(assistant.setScreenContext(on)),
+                ),
+                SettingsSwitchTile(
+                  key: const ValueKey('personal-assistant-screen-memory'),
+                  tinted: false,
+                  title: l10n.personalAssistantScreenMemory,
+                  subtitle: l10n.personalAssistantScreenMemoryHint,
+                  value: assistant.screenMemory,
+                  onChanged: (on) => unawaited(assistant.setScreenMemory(on)),
+                ),
+                SettingsSwitchTile(
+                  key: const ValueKey('personal-assistant-test-log'),
+                  tinted: false,
+                  title: '测试日志',
+                  subtitle: '记录伙伴功能的运行情况，方便排障；只存本机，不自动上传',
+                  value: assistant.testLog,
+                  onChanged: (on) => unawaited(assistant.setTestLog(on)),
+                ),
+                SettingsTile(
+                  title: '测试日志',
+                  subtitle: '查看运行记录，可导出成文件发给开发者排障',
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const CompanionTestLogPage(),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            );
+          },
         ),
         SettingsSection(
           title: l10n.companionNoticesApps,

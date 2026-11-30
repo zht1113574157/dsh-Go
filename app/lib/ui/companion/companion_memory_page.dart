@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../companion/companion_memory.dart';
 import '../../companion/companion_memory_id.dart';
+import '../../companion/companion_shared_context.dart';
 import '../../companion/companion_widget.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
@@ -21,6 +22,9 @@ import '../theme/app_icons.dart';
 import '../theme/semantic_colors.dart';
 
 const _maxLength = 512;
+
+/// 记得事页的屏幕记忆筛选：全部 / 只看屏幕记忆 / 隐藏屏幕记忆。
+enum _ScreenFilter { all, only, hide }
 
 class CompanionMemoryPage extends ConsumerStatefulWidget {
   const CompanionMemoryPage({super.key, required this.memory, this.characterId});
@@ -38,6 +42,13 @@ class _CompanionMemoryPageState extends ConsumerState<CompanionMemoryPage> {
 
   /// 从通知看到的: only her notes from notifications, with where each came from.
   bool _fromNotices = false;
+
+  /// 屏幕记忆筛选，默认全部显示。
+  _ScreenFilter _screenFilter = _ScreenFilter.all;
+
+  /// 用户手动展开 / 折叠过的屏幕分组。默认只展开今天的分组。
+  final Set<String> _expandedScreenGroups = {};
+  final Set<String> _collapsedScreenGroups = {};
 
   @override
   void initState() {
@@ -216,6 +227,234 @@ class _CompanionMemoryPageState extends ConsumerState<CompanionMemoryPage> {
     return null;
   }
 
+  /// The store attaches a source map to every recent card; screen cards
+  /// carry kind 'screen' with their package, scene and observed time.
+  Map<String, Object?>? _screenSource(MemoryRow row) {
+    final source = row['source'];
+    if (source is Map && source['kind'] == 'screen') return Map<String, Object?>.from(source);
+    return null;
+  }
+
+  bool _isScreenRow(MemoryRow row) => _screenSource(row) != null;
+
+  /// 微信 · 聊天 · 11月29日 14:05 for a screen note.
+  String _screenSubtitle(Map<String, Object?> source) {
+    final at = DateTime.fromMillisecondsSinceEpoch(source['observed_at_ms'] as int).toLocal();
+    final material = MaterialLocalizations.of(context);
+    final time = material.formatTimeOfDay(
+      TimeOfDay.fromDateTime(at),
+      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+    );
+    final scene = source['scene'] as String? ?? '';
+    final parts = <String>[
+      screenAppDisplayName(source['package'] as String),
+      if (scene.isNotEmpty) screenSceneLabel(scene),
+      '${material.formatShortMonthDay(at)} $time',
+    ];
+    return parts.join(' · ');
+  }
+
+  String _screenGroupKey(MemoryRow row) {
+    final source = _screenSource(row)!;
+    final at = DateTime.fromMillisecondsSinceEpoch(source['observed_at_ms'] as int).toLocal();
+    return "${source['package']}|${at.year}-${at.month}-${at.day}";
+  }
+
+  /// "微信 · 今天" / "微信 · 11月28日".
+  String _screenGroupTitle(MemoryRow row) {
+    final source = _screenSource(row)!;
+    final at = DateTime.fromMillisecondsSinceEpoch(source['observed_at_ms'] as int).toLocal();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(at.year, at.month, at.day);
+    final label = day == today
+        ? '今天'
+        : day == today.subtract(const Duration(days: 1))
+            ? '昨天'
+            : MaterialLocalizations.of(context).formatShortMonthDay(at);
+    return '${screenAppDisplayName(source['package'] as String)} · $label';
+  }
+
+  DateTime _screenGroupDate(MemoryRow row) {
+    final source = _screenSource(row)!;
+    final at = DateTime.fromMillisecondsSinceEpoch(source['observed_at_ms'] as int).toLocal();
+    return DateTime(at.year, at.month, at.day);
+  }
+
+  bool _screenGroupExpanded(_ScreenGroup group) {
+    if (_expandedScreenGroups.contains(group.key)) return true;
+    if (_collapsedScreenGroups.contains(group.key)) return false;
+    final now = DateTime.now();
+    return group.date == DateTime(now.year, now.month, now.day);
+  }
+
+  void _toggleScreenGroup(_ScreenGroup group) {
+    setState(() {
+      if (_screenGroupExpanded(group)) {
+        _collapsedScreenGroups.add(group.key);
+        _expandedScreenGroups.remove(group.key);
+      } else {
+        _expandedScreenGroups.add(group.key);
+        _collapsedScreenGroups.remove(group.key);
+      }
+    });
+  }
+
+  /// Screen text is hers to read in full and to forget, not to rewrite.
+  Future<void> _showScreenDetail(MemoryRow row) async {
+    final source = _screenSource(row);
+    await showAppDialog<void>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text(screenTitle(row['text']! as String)),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (source != null)
+                Text(
+                  _screenSubtitle(source),
+                  style: Theme.of(dialog).textTheme.bodySmall?.copyWith(
+                    color: DshColors.of(dialog).textTertiary,
+                  ),
+                ),
+              const SizedBox(height: 8),
+              Text(row['text']! as String),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            // 硬编码中文：测试日志页同款做法，避免为这一个新串走 l10n 再生成。
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _screenBadge() {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        border: Border.all(color: scheme.outline),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text('屏幕', style: TextStyle(fontSize: 11, color: scheme.secondary)),
+    );
+  }
+
+  Widget _screenTile(MemoryRow row) {
+    final source = _screenSource(row)!;
+    return SettingsTile(
+      icon: AppIcons.readScreen,
+      tinted: false,
+      title: screenTitle(row['text']! as String),
+      titleMaxLines: 1,
+      subtitle: _screenSubtitle(source),
+      onTap: () => unawaited(_showScreenDetail(row)),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _screenBadge(),
+          PopupMenuButton<String>(
+            enabled: !_busy,
+            tooltip: context.l10n.companionMemoryActions,
+            onSelected: (action) => unawaited(_action(action, row)),
+            itemBuilder: (_) => [PopupMenuItem(value: 'forget', child: Text(context.l10n.companionMemoryForget))],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _screenGroupHeader(_ScreenGroup group) {
+    final expanded = _screenGroupExpanded(group);
+    return SettingsTile(
+      icon: AppIcons.readScreen,
+      tinted: false,
+      title: group.title,
+      subtitle: '${group.rows.length} 条屏幕记忆',
+      onTap: () => _toggleScreenGroup(group),
+      trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+    );
+  }
+
+  Widget _tileForRow(MemoryRow row) {
+    if (_isScreenRow(row)) return _screenTile(row);
+    if (_noticeSource(row) case final source?) {
+      // What she saw in a notification is hers to forget, not to rewrite.
+      return SettingsTile(
+        icon: AppIcons.mail,
+        tinted: false,
+        title: row['text']! as String,
+        subtitle: source,
+        trailing: PopupMenuButton<String>(
+          enabled: !_busy,
+          tooltip: context.l10n.companionMemoryActions,
+          onSelected: (action) => unawaited(_action(action, row)),
+          itemBuilder: (_) => [PopupMenuItem(value: 'forget', child: Text(context.l10n.companionMemoryForget))],
+        ),
+      );
+    }
+    return SettingsTile(
+      icon: AppIcons.bookmark,
+      tinted: false,
+      title: row['text']! as String,
+      subtitle: switch (row['layer']) {
+        'diary' => '${context.l10n.companionMemoryDiary} · ${row['local_day']}',
+        'impression' => context.l10n.companionMemoryImpression,
+        _ => row['collection'] == 'person' ? context.l10n.companionMemoryPerson : context.l10n.companionMemoryCard,
+      },
+      onTap: _busy ? null : () => _edit(row),
+      trailing: PopupMenuButton<String>(
+        enabled: !_busy,
+        tooltip: context.l10n.companionMemoryActions,
+        onSelected: (action) => unawaited(_action(action, row)),
+        itemBuilder: (_) => [
+          PopupMenuItem(value: 'edit', child: Text(context.l10n.companionMemoryEdit)),
+          PopupMenuItem(value: 'forget', child: Text(context.l10n.companionMemoryForget)),
+        ],
+      ),
+    );
+  }
+
+  /// Screen rows fold into one collapsible section per app + local day; the
+  /// section sits at its first member in the page's existing card order.
+  /// Every other row renders exactly as before.
+  List<Widget> _listChildren(List<MemoryRow> cards) {
+    final blocks = <Object>[];
+    final groupAt = <String, int>{};
+    for (final row in cards) {
+      if (!_isScreenRow(row)) {
+        blocks.add(row);
+        continue;
+      }
+      final key = _screenGroupKey(row);
+      final at = groupAt[key];
+      if (at == null) {
+        groupAt[key] = blocks.length;
+        blocks.add(
+          _ScreenGroup(key: key, title: _screenGroupTitle(row), date: _screenGroupDate(row), rows: [row]),
+        );
+      } else {
+        (blocks[at] as _ScreenGroup).rows.add(row);
+      }
+    }
+    return [
+      for (final block in blocks)
+        if (block is MemoryRow)
+          _tileForRow(block)
+        else if (block is _ScreenGroup) ...[
+          _screenGroupHeader(block),
+          if (_screenGroupExpanded(block)) for (final row in block.rows) _screenTile(row),
+        ],
+    ];
+  }
+
   Future<void> _action(String action, MemoryRow row) async {
     if (_busy) return;
     if (action == 'edit') return _edit(row);
@@ -228,7 +467,13 @@ class _CompanionMemoryPageState extends ConsumerState<CompanionMemoryPage> {
     final notices = widget.memory.store.noticeMemories();
     // The filter goes with the last note: clearing them returns to all of her memory.
     final fromNotices = _fromNotices && notices.isNotEmpty;
-    final cards = fromNotices ? notices : widget.memory.store.memoryPageCards(characterId: widget.characterId);
+    final allCards = fromNotices ? notices : widget.memory.store.memoryPageCards(characterId: widget.characterId);
+    final hasScreenRows = allCards.any(_isScreenRow);
+    final cards = switch (_screenFilter) {
+      _ScreenFilter.only => [for (final row in allCards) if (_isScreenRow(row)) row],
+      _ScreenFilter.hide => [for (final row in allCards) if (!_isScreenRow(row)) row],
+      _ScreenFilter.all => allCards,
+    };
     final Widget list = cards.isEmpty
         ? EmptyView(
             icon: AppIcons.bookmark,
@@ -239,44 +484,7 @@ class _CompanionMemoryPageState extends ConsumerState<CompanionMemoryPage> {
           )
         : SheetGroup(
             margin: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-            children: [
-              for (final row in cards)
-                if (_noticeSource(row) case final source?)
-                  // What she saw in a notification is hers to forget, not to rewrite.
-                  SettingsTile(
-                    icon: AppIcons.mail,
-                    tinted: false,
-                    title: row['text']! as String,
-                    subtitle: source,
-                    trailing: PopupMenuButton<String>(
-                      enabled: !_busy,
-                      tooltip: l10n.companionMemoryActions,
-                      onSelected: (action) => unawaited(_action(action, row)),
-                      itemBuilder: (_) => [PopupMenuItem(value: 'forget', child: Text(l10n.companionMemoryForget))],
-                    ),
-                  )
-                else
-                  SettingsTile(
-                    icon: AppIcons.bookmark,
-                    tinted: false,
-                    title: row['text']! as String,
-                    subtitle: switch (row['layer']) {
-                      'diary' => '${l10n.companionMemoryDiary} · ${row['local_day']}',
-                      'impression' => l10n.companionMemoryImpression,
-                      _ => row['collection'] == 'person' ? l10n.companionMemoryPerson : l10n.companionMemoryCard,
-                    },
-                    onTap: _busy ? null : () => _edit(row),
-                    trailing: PopupMenuButton<String>(
-                      enabled: !_busy,
-                      tooltip: l10n.companionMemoryActions,
-                      onSelected: (action) => unawaited(_action(action, row)),
-                      itemBuilder: (_) => [
-                        PopupMenuItem(value: 'edit', child: Text(l10n.companionMemoryEdit)),
-                        PopupMenuItem(value: 'forget', child: Text(l10n.companionMemoryForget)),
-                      ],
-                    ),
-                  ),
-            ],
+            children: _listChildren(cards),
           );
     final Widget body = notices.isEmpty
         ? list
@@ -296,6 +504,22 @@ class _CompanionMemoryPageState extends ConsumerState<CompanionMemoryPage> {
                   expand: true,
                 ),
               ),
+              if (hasScreenRows)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: SegmentedPill<_ScreenFilter>(
+                    key: const ValueKey('memory-screen-filter'),
+                    segments: [
+                      PillSegment(_ScreenFilter.all, l10n.companionMemoryAll),
+                      // 硬编码中文：测试日志页同款做法，避免为这两个新串走 l10n 再生成。
+                      const PillSegment(_ScreenFilter.only, '只看屏幕记忆'),
+                      const PillSegment(_ScreenFilter.hide, '隐藏屏幕记忆'),
+                    ],
+                    selected: _screenFilter,
+                    onChanged: (value) => setState(() => _screenFilter = value),
+                    expand: true,
+                  ),
+                ),
               list,
               if (fromNotices)
                 SheetGroup(
@@ -323,4 +547,16 @@ class _CompanionMemoryPageState extends ConsumerState<CompanionMemoryPage> {
       slivers: [SliverToBoxAdapter(child: body)],
     );
   }
+}
+
+/// One app + one local day of screen memories, rendered as a collapsible
+/// section inside the flat list. The block sits at its first member in the
+/// page's existing card order.
+class _ScreenGroup {
+  _ScreenGroup({required this.key, required this.title, required this.date, required this.rows});
+
+  final String key;
+  final String title;
+  final DateTime date;
+  final List<MemoryRow> rows;
 }

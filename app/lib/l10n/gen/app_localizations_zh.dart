@@ -5089,6 +5089,9 @@ class L10nZh extends L10n {
   String get companionTitle => '伙伴小屋';
 
   @override
+  String get companionMainConversation => '主对话';
+
+  @override
   String get companionEntrySubtitle => '和她待一会儿';
 
   @override
@@ -7379,10 +7382,31 @@ class L10nZh extends L10n {
 
   @override
   String get companionNoticesFooter =>
-      '通知会发给你给她配置的模型（现在是 DeepSeek），只发你选的 App 的。原文不存，只存她记下的那几句近况，在记忆页能看到、能删；本机另外只留条数、用量和防重复用的标记。锁屏时她不看。';
+      '通知会发给你给她配置的模型（现在是 DeepSeek），只发你选的 App 的。通知正文会进每个对话、写进记忆，在记忆页能看到、能删；本机另外只留条数、用量和防重复用的标记。锁屏时她不看。';
 
   @override
   String get companionNoticesFailed => '没改成，再试一次';
+
+  @override
+  String get personalAssistant => '个人助理';
+
+  @override
+  String get personalAssistantNoticeBridge => '通知桥接';
+
+  @override
+  String get personalAssistantNoticeBridgeHint => '通知正文进每个对话，还会写进记忆；关掉就什么都不桥接';
+
+  @override
+  String get personalAssistantScreenContext => '屏幕上下文';
+
+  @override
+  String get personalAssistantScreenContextHint => '屏幕上的文字进每个对话的上下文；截图本身不存';
+
+  @override
+  String get personalAssistantScreenMemory => '屏幕存记忆';
+
+  @override
+  String get personalAssistantScreenMemoryHint => '值得记的屏幕内容写进记忆，越用越懂你';
 
   @override
   String get companionNoticeLevelOff => '不看';

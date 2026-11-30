@@ -20,7 +20,6 @@ import '../../companion/companion_residency.dart';
 import '../../companion/companion_adapt.dart';
 import '../../companion/companion_agent.dart';
 import '../../companion/companion_agent_task_ui.dart';
-import '../../companion/companion_always_on.dart' show companionAlwaysOnOwnerProvider;
 import '../../companion/companion_float.dart' show companionPackNameProvider;
 import '../../feel/feel.dart';
 import '../../state/companion_agent_state.dart';
@@ -243,7 +242,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
 
   /// What is under the open log (her input, a question of her host's), as laid out.
   double _bottomHeight = _composerRoom;
-  ({(CompanionMemoryStore, int, int, String?, String) key, List<CompanionLogEntry> entries})? _savedLightLog;
+({(CompanionMemoryStore, int, int, String?, String) key, List<({int atMs, CompanionLogEntry entry})> entries})? _savedLightLog;
   ({(CompanionMemoryStore, int, int, String?, String) key, List<({DateTime at, String text})> lines})?
   _savedScreenLines;
 
@@ -2660,65 +2659,95 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     setState(() => _bottomHeight = height);
   }
 
-  List<CompanionLogEntry> get _visibleLightEntries {
-    List<CompanionLogEntry> read(List<CompanionLine> lines, {bool legacy = false, String? speaking}) => [
-      for (final entry in companionLogFromLight(lines, speaking: speaking))
-        if (legacy && entry.speaker == CompanionLogSpeaker.her)
-          CompanionLogEntry.her(entry.text, who: context.l10n.companionLegacyConversation)
-        else
-          entry,
-    ];
-    List<CompanionLogEntry> saved() {
-      final store = _memoryOwner?.store;
-      if (store == null) return const [];
-      final role = _attachment.characterId;
-      // When it was said, and whether about the screen, for the full log.
-      CompanionLogEntry timed(CompanionLogEntry entry, Map<String, Object?> row) {
-        final ms = row['said_at_utc'];
-        final at = ms is int ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true) : null;
-        final screen = (row['id']! as String).startsWith(companionScreenLinePrefix);
-        return switch (entry.speaker) {
-          CompanionLogSpeaker.you => CompanionLogEntry.you(entry.text, at: at),
-          CompanionLogSpeaker.her => CompanionLogEntry.her(entry.text, who: entry.who, at: at, screen: screen),
-          _ => entry,
-        };
-      }
+  /// One light line (or the line she is speaking now) as log entries. Legacy
+  /// lines of hers carry the old conversation's name instead of her own.
+  List<CompanionLogEntry> _lightLineEntries(List<CompanionLine> lines, {bool legacy = false, String? speaking}) => [
+    for (final entry in companionLogFromLight(lines, speaking: speaking))
+      if (legacy && entry.speaker == CompanionLogSpeaker.her)
+        CompanionLogEntry.her(entry.text, who: context.l10n.companionLegacyConversation)
+      else
+        entry,
+  ];
 
-      List<CompanionLogEntry> project() => [
-        for (final row in store.messages())
-          if ((row['session_id']! as String).startsWith('light:') &&
-              (row['character_id'] == null || row['character_id'] == role))
-            for (final entry in read([
-              row['role'] == 'user'
-                  ? CompanionLine.user(row['text']! as String)
-                  : CompanionLine.her(row['text']! as String),
-            ], legacy: row['character_id'] == null))
-              timed(entry, row),
-      ];
-      if (!_logOpen) return project();
-      // New/edited messages advance next_seq. Forget can remove older messages
-      // under an existing sequence and advances control_revision instead.
-      final archive = store.archive;
-      final key = (
-        store,
-        archive['next_seq']! as int,
-        archive['control_revision']! as int,
-        role,
-        context.l10n.companionLegacyConversation,
-      );
-      final previous = _savedLightLog;
-      if (previous != null && previous.key == key) return previous.entries;
-      final entries = project();
-      _savedLightLog = (key: key, entries: entries);
-      return entries;
-    }
-
-    return [
-      ...read(_lightHistory?.lines ?? const [], legacy: true),
-      ...saved(),
-      ...read(const [], speaking: _attachment.pendingText),
+  /// The light session's stored lines as (time, entry) pairs, cached by the
+  /// store's sequence. The light agent's own lines live only here, never in
+  /// the engine session: her screen replies (and the rest of the phone-side
+  /// conversation). The time is the row's said_at_utc (UTC epoch ms).
+  List<({int atMs, CompanionLogEntry entry})> _savedLightTimed() {
+    final store = _memoryOwner?.store;
+    if (store == null) return const [];
+    final role = _attachment.characterId;
+    List<({int atMs, CompanionLogEntry entry})> project() => [
+      for (final row in store.messages())
+        if ((row['session_id']! as String).startsWith('light:') &&
+            (row['character_id'] == null || row['character_id'] == role))
+          for (final entry in _lightLineEntries([
+            row['role'] == 'user'
+                ? CompanionLine.user(row['text']! as String)
+                : CompanionLine.her(row['text']! as String),
+          ], legacy: row['character_id'] == null))
+            (atMs: row['said_at_utc']! as int, entry: entry),
     ];
+    if (!_logOpen) return project();
+    // New/edited messages advance next_seq. Forget can remove older messages
+    // under an existing sequence and advances control_revision instead.
+    final archive = store.archive;
+    final key = (
+      store,
+      archive['next_seq']! as int,
+      archive['control_revision']! as int,
+      role,
+      context.l10n.companionLegacyConversation,
+    );
+    final previous = _savedLightLog;
+    if (previous != null && previous.key == key) return previous.entries;
+    final entries = project();
+    _savedLightLog = (key: key, entries: entries);
+    return entries;
   }
+
+  /// The light session's stored lines as plain entries (the timed pairs
+  /// without their times), for the phone-mode log.
+  List<CompanionLogEntry> _savedLightEntries() => [for (final t in _savedLightTimed()) t.entry];
+
+  /// When a chat item was said, for ordering the log. User and assistant
+  /// items carry their time; tool and notice items do not, so they borrow the
+  /// previous item's time (they belong to its turn).
+  DateTime? _chatItemTime(ChatItem item) => switch (item) {
+    UserChatItem(:final time) => time,
+    AssistantChatItem(:final time) => time,
+    _ => null,
+  };
+
+  /// The full-mode log, ordered by when each line was said: the engine
+  /// session's items merged with the store's light lines. Both sides carry a
+  /// time (chat items: [time], store rows: said_at_utc, both UTC epoch ms),
+  /// so a screen reply lands in its real chronological spot instead of
+  /// floating at the bottom. Ties keep their source order (chat first).
+  List<CompanionLogEntry> _mergedLogEntries(List<ChatItem> items) {
+    final timed = <({int atMs, int order, CompanionLogEntry entry})>[];
+    var order = 0;
+    DateTime? lastTime;
+    for (final item in items) {
+      final own = _chatItemTime(item);
+      if (own != null) lastTime = own;
+      final time = lastTime ?? DateTime.now();
+      for (final entry in companionLogFromChat([item], emotions: _moves.emotionLabels, actions: _moves.actionLabels)) {
+        timed.add((atMs: time.millisecondsSinceEpoch, order: order++, entry: entry));
+      }
+    }
+    for (final t in _savedLightTimed()) {
+      timed.add((atMs: t.atMs, order: order++, entry: t.entry));
+    }
+    timed.sort((a, b) => a.atMs != b.atMs ? a.atMs.compareTo(b.atMs) : a.order.compareTo(b.order));
+    return [for (final t in timed) t.entry];
+  }
+
+  List<CompanionLogEntry> get _visibleLightEntries => [
+    ..._lightLineEntries(_lightHistory?.lines ?? const [], legacy: true),
+    ..._savedLightEntries(),
+    ..._lightLineEntries(const [], speaking: _attachment.pendingText),
+  ];
 
   /// What she said about the screen in host session [session], kept on this
   /// phone: the session never had these, so the full-mode log puts them
@@ -3260,10 +3289,10 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     );
   }
 
-  /// 陪你看屏幕: the resident observer's settings. Native state is the authority;
+  /// 陪你看屏幕: the App-level observer's settings. Native state is the authority;
   /// the sheet only mirrors it and sends changes back.
   void _openScreen() {
-    final screen = ref.read(companionAlwaysOnOwnerProvider).screen;
+    final screen = ref.read(companionScreenObserverProvider);
     unawaited(screen.refresh());
     unawaited(
       showAppSheet<void>(

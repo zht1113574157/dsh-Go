@@ -1,0 +1,112 @@
+# DSH Go APK 打包（fork 专属，手动触发）
+#
+# 用法：仓库 → Actions → Build APK → Run workflow。只打 arm64（手机用）。
+# 步骤照抄仓库本地构建做法（README“构建”一节）：
+#   setup-toolchain → runtime/build-runtime.sh arm64-v8a → tooling/build-apk.sh -f arm64
+#
+# 签名：不配 app/android/key.properties，走默认的 debug 签名（README 第 285 行）。
+#   debug 签名的包不能直接覆盖官方 v1.4.0（签名不同会安装失败）：
+#   要么改包名当另一个 App 共存（仓库自带 --side 选项，包名 ...dsh_app.test），
+#   要么先卸载官方版再装（会清空对话、Linux 环境和设置，README 第 63 行）。
+#   以后配正式签名：把 keystore 和 key.properties 通过 GitHub Secrets 注入，再改这份文件。
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  NODE_VERSION: 24.22.1
+  GRADLE_VERSION: 9.3.1
+  TZ: Asia/Shanghai
+
+jobs:
+  build-apk:
+    name: Build arm64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Gradle：仓库不提交 gradlew（ci.yml 有说明），打包用的系统 Gradle 从这里来，
+      # 和 ci.yml 的 Android 任务用的同一版本。
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      # 工具链：JDK 17 + Flutter 3.47.7 + Android SDK/NDK，装到 ~/dev（脚本默认），
+      # 并写出 tooling/env.sh 供后面步骤 source。
+      # 注意：脚本还会下载模拟器镜像，打包用不上但省不掉，第一次跑会多花几分钟。
+      - name: Install toolchain
+        timeout-minutes: 30
+        run: bash tooling/setup-toolchain.sh
+
+      # 复用运行时下载缓存：build-runtime.sh 把下载放 runtime/.cache 并每次校验，
+      # 第二次跑就不用重新下载 Ubuntu 底包和 Node。
+      - name: Restore runtime download cache
+        id: runtime-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: runtime-cache-v1-${{ runner.os }}-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**/package*.json', 'runtime/patches/**', 'runtime/lib/rtbuild.py') }}
+
+      # 生成 arm64 的 Linux 运行时（Ubuntu 底包 + Node + 已打补丁的 DSH），
+      # 产物进 runtime/out/arm64-v8a，供打包步骤校验和装进 APK。
+      # 只打 arm64：build-runtime.sh 不带参数会两个 ABI 都打，费时间。
+      - name: Build arm64 runtime
+        timeout-minutes: 60
+        run: |
+          source tooling/env.sh
+          bash runtime/build-runtime.sh arm64-v8a
+
+      - name: Save runtime download cache
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
+
+      # 同步 Flutter 依赖（和 ci.yml 的 Android 任务一样用 --enforce-lockfile），
+      # 顺带生成 android/local.properties（sdk.dir / flutter.sdk）。
+      - name: Flutter pub get
+        working-directory: app
+        run: |
+          source ../tooling/env.sh
+          flutter pub get --enforce-lockfile
+
+      # 打 arm64 release 包。
+      # --no-companion：伴侣包（whale-girl.zip）是授权素材，不在仓库里，CI 里没有；
+      #   release 构建缺了它会直接失败。去掉伴侣包的 APK 能正常装、正常用，
+      #   只是伴侣功能没有那份授权素材。
+      # DSH_BETA_TOKEN_FILE=（空）：不嵌入内测通道令牌，和 README 示例一致。
+      # 不加 --keep-daemon：跑完就停 Gradle daemon，CI 用完就扔，不用留。
+      - name: Build arm64 APK
+        timeout-minutes: 30
+        run: |
+          source tooling/env.sh
+          DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh -f arm64 --no-companion
+
+      - name: Show APK
+        run: |
+          ls -la app/build/app/outputs/flutter-apk/
+          sha256sum app/build/app/outputs/flutter-apk/app-arm64-release.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-go-arm64-apk
+          path: app/build/app/outputs/flutter-apk/app-arm64-release.apk
+          if-no-files-found: error
+          retention-days: 30

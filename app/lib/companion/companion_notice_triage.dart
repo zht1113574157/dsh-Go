@@ -5,6 +5,7 @@ import 'companion_notice_channel.dart';
 import 'companion_notice_decision.dart';
 import 'companion_notice_model.dart';
 import 'companion_notice_rate.dart';
+import 'companion_test_log.dart';
 
 export 'companion_notice_channel.dart';
 export 'companion_notice_decision.dart';
@@ -87,13 +88,20 @@ class CompanionNoticeTriage {
 
   Future<void> _one(int generation) async {
     bool alive() => !_closed && generation == _generation;
-    if (!model.configured) return;
+    if (!model.configured) {
+      companionTestLog.record(CompanionTestLogKind.triage, '分流跳过：模型未配置（没 key）');
+      return;
+    }
     final status = await channel.status();
     if (!alive()) return;
     _epoch = status.epoch;
     if (!status.readable) return;
     final pending = await channel.pending();
     if (!alive() || pending.isEmpty) return;
+    companionTestLog.record(
+      CompanionTestLogKind.triage,
+      '分流看到 ${pending.length} 条待处理通知',
+    );
     final now = _now();
     final at = now.millisecondsSinceEpoch;
     final modelReady = rate.availableAt(now);
@@ -130,6 +138,7 @@ class CompanionNoticeTriage {
     }
 
     List<CompanionNoticeDecision> decisions;
+    final stopwatch = Stopwatch()..start();
     try {
       decisions = await model.classify(
         batch,
@@ -145,6 +154,12 @@ class CompanionNoticeTriage {
         rate.failed(_now());
         onFailure(code);
       }
+      if (code != 'cancelled') {
+        companionTestLog.record(
+          CompanionTestLogKind.error,
+          '分流失败：$code，用时 ${stopwatch.elapsedMilliseconds}ms',
+        );
+      }
       // The original batch was removed by takeBatch. Only remaining/new items
       // can be considered when the persistent backoff expires.
       _dirty = true;
@@ -159,6 +174,10 @@ class CompanionNoticeTriage {
       if (!alive()) return;
       deliver(decision);
     }
+    companionTestLog.record(
+      CompanionTestLogKind.triage,
+      '分流完成：${decisions.length} 个决定，用时 ${stopwatch.elapsedMilliseconds}ms',
+    );
     _dirty = true;
   }
 

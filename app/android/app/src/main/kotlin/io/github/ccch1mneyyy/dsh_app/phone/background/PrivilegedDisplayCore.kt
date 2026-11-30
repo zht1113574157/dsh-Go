@@ -213,7 +213,7 @@ class PrivilegedDisplayCore internal constructor(
                 lock.withLock {
                     requireTreeReady()
                     if (selfCheckOwner || targetSequence != null) throw Fault("identityChanged")
-                    grantSecureSettings(request.getInt(Proto.USER))
+                    grantSecureSettings(request.getInt(Proto.USER), SecureSettingsGrant.packageName(request.getString(Proto.APP_PACKAGE)))
                 }
                 response.putBoolean(Proto.OK, true)
                 return response
@@ -2036,12 +2036,13 @@ class PrivilegedDisplayCore internal constructor(
     }
 
     /**
-     * `pm grant` of WRITE_SECURE_SETTINGS to this app, through the binder `pm` itself uses:
+     * `pm grant` of WRITE_SECURE_SETTINGS to [packageName], through the binder `pm` itself uses:
      * IPackageManager up to Android 10, IPermissionManager from 11 (Android 15 added a device id
-     * before the user). Fixed permission, fixed package.
+     * before the user). Fixed permission; the package is the caller's own, falling back to the
+     * original app's package for requests from older clients that name none.
      */
     @SuppressLint("PrivateApi")
-    private fun grantSecureSettings(userId: Int) {
+    private fun grantSecureSettings(userId: Int, packageName: String) {
         val (service, type) = if (Build.VERSION.SDK_INT >= 30) "permissionmgr" to "android.permission.IPermissionManager"
             else "package" to "android.content.pm.IPackageManager"
         val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
@@ -2050,10 +2051,10 @@ class PrivilegedDisplayCore internal constructor(
         val grant = manager.javaClass.methods.first { it.name == "grantRuntimePermission" }
         val permission = SecureSettingsGrant.PERMISSION
         val args = when {
-            grant.parameterTypes.size == 3 -> arrayOf<Any>(Proto.APP_PACKAGE, permission, userId)
+            grant.parameterTypes.size == 3 -> arrayOf<Any>(packageName, permission, userId)
             // VirtualDeviceManager.PERSISTENT_DEVICE_ID_DEFAULT, or Context.DEVICE_ID_DEFAULT.
-            grant.parameterTypes[2] == String::class.java -> arrayOf<Any>(Proto.APP_PACKAGE, permission, "default:0", userId)
-            else -> arrayOf<Any>(Proto.APP_PACKAGE, permission, 0, userId)
+            grant.parameterTypes[2] == String::class.java -> arrayOf<Any>(packageName, permission, "default:0", userId)
+            else -> arrayOf<Any>(packageName, permission, 0, userId)
         }
         try {
             grant.invoke(manager, *args)

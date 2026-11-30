@@ -11,6 +11,8 @@ import 'package:http/http.dart' as http;
 import 'companion_agent_loop.dart';
 import 'companion_agent_tools.dart';
 import 'companion_light.dart';
+import 'companion_notice_route.dart';
+import 'companion_test_log.dart';
 
 enum CompanionMemoryWork { idle, waiting, configuration, stale, committed, invalid }
 
@@ -81,20 +83,35 @@ abstract interface class CompanionAgentModelTransport implements CompanionMemory
 }
 
 class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
-  CompanionLightMemoryTransport({required this.apiKey, http.Client Function()? client})
+  CompanionLightMemoryTransport({required this.apiKey, http.Client Function()? client, this.route})
     : _client = client ?? http.Client.new;
 
   final String Function() apiKey;
   final http.Client Function() _client;
 
-  @override
-  String get provider => 'deepseek';
+  /// The custom-provider route the host resolved, if any. Read at call time
+  /// (the host sets it after startup); null means the Light default.
+  final CompanionNoticeRoute? Function()? route;
+
+  /// The route in effect right now, if the host has resolved one.
+  CompanionNoticeRoute? get _route => route?.call();
+
+  /// The key to use: the custom route's key when one is set, else the
+  /// settings key.
+  String get _key {
+    final routeKey = _route?.key.trim();
+    if (routeKey != null && routeKey.isNotEmpty) return routeKey;
+    return apiKey().trim();
+  }
 
   @override
-  String get model => companionLightModel;
+  String get provider => _route?.provider ?? 'deepseek';
 
   @override
-  bool get configured => apiKey().trim().isNotEmpty;
+  String get model => _route?.model ?? companionLightModel;
+
+  @override
+  bool get configured => _key.isNotEmpty;
 
   @override
   bool get agentConfigured => configured;
@@ -117,7 +134,7 @@ class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
     int maxTokens = 800,
   }) => request.read(
     client: _client(),
-    apiKey: apiKey().trim(),
+    apiKey: _key,
     system: system,
     messages: messages,
     tools: tools,
@@ -131,6 +148,11 @@ class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
     onUsage: (usage) => onUsage(usage.toJson()),
     onUsageSettled: onUsageSettled,
     maxTokens: maxTokens,
+    endpoint: _route?.endpoint,
+    model: _route?.model,
+    provider: _route?.provider,
+    protocol: _route?.protocol,
+    headers: _route?.headers,
   );
 
   @override
@@ -153,10 +175,15 @@ class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
     try {
       await for (final delta in streamCompanionReply(
         client: client,
-        apiKey: apiKey(),
+        apiKey: _key,
         system: system,
         lines: [CompanionLine.user(input)],
         maxTokens: maxTokens,
+        endpoint: _route?.endpoint,
+        model: _route?.model,
+        provider: _route?.provider,
+        protocol: _route?.protocol,
+        headers: _route?.headers,
         onSent: () {
           onSent();
           sent = true;
@@ -170,8 +197,16 @@ class CompanionLightMemoryTransport implements CompanionAgentModelTransport {
       }
       // The production stream emits a receipt for every sent request. A clean
       // end requires message_stop; truncated JSON still goes to the validator.
+      companionTestLog.record(
+        CompanionTestLogKind.memory,
+        '记忆提取成功：$category',
+      );
       return CompanionAuxiliaryReply(text: text.toString(), terminal: receipt!.terminal, complete: receipt!.complete);
     } on CompanionLightError catch (error) {
+      companionTestLog.record(
+        CompanionTestLogKind.error,
+        '记忆提取失败：$category（${error.failure.name}）',
+      );
       throw CompanionAuxiliaryError(
         configuration:
             error.failure == CompanionLightFailure.noKey ||

@@ -3186,6 +3186,7 @@
     }
   },
   "companionTitle": "伙伴小屋",
+  "companionMainConversation": "主对话",
   "companionEntrySubtitle": "和她待一会儿",
   "companionDefaultName": "她",
   "companionInputHint": "和{name}说点什么",
@@ -4395,8 +4396,15 @@
       }
     }
   },
-  "companionNoticesFooter": "通知会发给你给她配置的模型（现在是 DeepSeek），只发你选的 App 的。原文不存，只存她记下的那几句近况，在记忆页能看到、能删；本机另外只留条数、用量和防重复用的标记。锁屏时她不看。",
+  "companionNoticesFooter": "通知会发给你给她配置的模型（现在是 DeepSeek），只发你选的 App 的。通知正文会进每个对话、写进记忆，在记忆页能看到、能删；本机另外只留条数、用量和防重复用的标记。锁屏时她不看。",
   "companionNoticesFailed": "没改成，再试一次",
+  "personalAssistant": "个人助理",
+  "personalAssistantNoticeBridge": "通知桥接",
+  "personalAssistantNoticeBridgeHint": "通知正文进每个对话，还会写进记忆；关掉就什么都不桥接",
+  "personalAssistantScreenContext": "屏幕上下文",
+  "personalAssistantScreenContextHint": "屏幕上的文字进每个对话的上下文；截图本身不存",
+  "personalAssistantScreenMemory": "屏幕存记忆",
+  "personalAssistantScreenMemoryHint": "值得记的屏幕内容写进记忆，越用越懂你",
   "companionNoticeLevelOff": "不看",
   "companionNoticeLevelOffHint": "这个 App 的通知她不读",
   "companionNoticeLevelGlance": "看一眼",

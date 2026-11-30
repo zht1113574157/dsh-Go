@@ -9392,6 +9392,12 @@ abstract class L10n {
   /// **'伙伴小屋'**
   String get companionTitle;
 
+  /// No description provided for @companionMainConversation.
+  ///
+  /// In zh, this message translates to:
+  /// **'主对话'**
+  String get companionMainConversation;
+
   /// No description provided for @companionEntrySubtitle.
   ///
   /// In zh, this message translates to:
@@ -13713,7 +13719,7 @@ abstract class L10n {
   /// No description provided for @companionNoticesFooter.
   ///
   /// In zh, this message translates to:
-  /// **'通知会发给你给她配置的模型（现在是 DeepSeek），只发你选的 App 的。原文不存，只存她记下的那几句近况，在记忆页能看到、能删；本机另外只留条数、用量和防重复用的标记。锁屏时她不看。'**
+  /// **'通知会发给你给她配置的模型（现在是 DeepSeek），只发你选的 App 的。通知正文会进每个对话、写进记忆，在记忆页能看到、能删；本机另外只留条数、用量和防重复用的标记。锁屏时她不看。'**
   String get companionNoticesFooter;
 
   /// No description provided for @companionNoticesFailed.
@@ -13721,6 +13727,48 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'没改成，再试一次'**
   String get companionNoticesFailed;
+
+  /// No description provided for @personalAssistant.
+  ///
+  /// In zh, this message translates to:
+  /// **'个人助理'**
+  String get personalAssistant;
+
+  /// No description provided for @personalAssistantNoticeBridge.
+  ///
+  /// In zh, this message translates to:
+  /// **'通知桥接'**
+  String get personalAssistantNoticeBridge;
+
+  /// No description provided for @personalAssistantNoticeBridgeHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'通知正文进每个对话，还会写进记忆；关掉就什么都不桥接'**
+  String get personalAssistantNoticeBridgeHint;
+
+  /// No description provided for @personalAssistantScreenContext.
+  ///
+  /// In zh, this message translates to:
+  /// **'屏幕上下文'**
+  String get personalAssistantScreenContext;
+
+  /// No description provided for @personalAssistantScreenContextHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'屏幕上的文字进每个对话的上下文；截图本身不存'**
+  String get personalAssistantScreenContextHint;
+
+  /// No description provided for @personalAssistantScreenMemory.
+  ///
+  /// In zh, this message translates to:
+  /// **'屏幕存记忆'**
+  String get personalAssistantScreenMemory;
+
+  /// No description provided for @personalAssistantScreenMemoryHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'值得记的屏幕内容写进记忆，越用越懂你'**
+  String get personalAssistantScreenMemoryHint;
 
   /// No description provided for @companionNoticeLevelOff.
   ///
