@@ -342,12 +342,11 @@ class SharedContextFeed {
 
 /// host 侧 rootfs：<filesDir>/runtime/rootfs（RuntimeInstaller.kt 37-38 行）。
 Future<String> guestRootHostPath() async {
-  // path_provider 在 Android 上：getApplicationSupportDirectory() = <filesDir>/flutter，
-  // getApplicationDocumentsDirectory() = <filesDir>/app_flutter。
-  // 取 parent 即 filesDir。取完校验一次 rootfs 目录确实存在，不存在就报错走 fail-open。
+  // path_provider 在 Android 上：getApplicationSupportDirectory() 就是 filesDir 本身
+  //（自 2.0.13 起由 getFilesDir 提供，没有 /flutter 这一级），直接用，不取 parent。
+  // 取完校验一次 rootfs 目录确实存在，不存在就报错走 fail-open。
   final support = await getApplicationSupportDirectory();
-  final filesDir = Directory(support.path).parent;
-  final rootfs = Directory('${filesDir.path}/runtime/rootfs');
+  final rootfs = Directory('${support.path}/runtime/rootfs');
   if (!await rootfs.exists()) throw StateError('runtime rootfs not installed');
   return await rootfs.resolveSymbolicLinks(); // 归一 /data/data 与 /data/user/0
 }
