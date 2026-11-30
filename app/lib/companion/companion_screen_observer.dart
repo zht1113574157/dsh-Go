@@ -39,6 +39,11 @@ class CompanionScreenObserver {
   bool _reducedPower = false;
   int _generation = 0;
   String? _inFlightSample;
+  // Sample-log throttle: a sample lands every ~5s, and the log would be
+  // nothing but samples. Log the first sample per package, then at most
+  // one sample summary per minute while the package stays the same.
+  int _lastScreenSampleLogAtMs = 0;
+  String? _lastScreenSamplePkg;
 
   void start() {
     if (_disposed || _active) return;
@@ -351,11 +356,21 @@ class CompanionScreenObserver {
         captureMethod: sample['capture_method'] as String,
         observedAtMs: sample['observed_at_ms'] as int,
       );
-      companionTestLog.record(
-        CompanionTestLogKind.screen,
-        '屏幕采样：${sample['package_name']}',
-        detail: sample['text'] as String,
-      );
+      // Summary only: the full accessibility text used to be dumped here
+      // (44 full dumps in six minutes). Package + size + line count says
+      // sampling is alive; the text itself stays in the feed/snapshot.
+      final sampleText = sample['text'] as String;
+      final samplePkg = sample['package_name'] as String;
+      if (samplePkg != _lastScreenSamplePkg || now - _lastScreenSampleLogAtMs >= 60000) {
+        _lastScreenSamplePkg = samplePkg;
+        _lastScreenSampleLogAtMs = now;
+        companionTestLog.record(
+          CompanionTestLogKind.screen,
+          '屏幕采样：$samplePkg',
+          detail:
+              '${sampleText.runes.length} 字 · ${sampleText.split('\n').where((l) => l.trim().isNotEmpty).length} 行',
+        );
+      }
       final reading = CompanionScreenReading.parse(
         await agent.classifyScreen(
           context: context,

@@ -17,6 +17,7 @@
 // the provider is read at app startup, or move `host.start()` to the app's
 // startup sequence.
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/foundation.dart';
@@ -79,6 +80,8 @@ class CompanionNoticeHost extends ChangeNotifier {
   bool _started = false;
   bool _closed = false;
   String? _failure;
+  // Last snapshot outcome line logged; identical flushes are not logged twice.
+  String? _lastSnapshotLog;
 
   /// Last failure code, for the agent/debugging. Null when healthy.
   String? get failure => _failure;
@@ -465,19 +468,38 @@ class CompanionNoticeHost extends ChangeNotifier {
     if (connection == null || !connection.isLocal) return;
     final client = connection.client;
     final snapshot = SharedContextFeed.instance.snapshotJson(nowMs: DateTime.now().millisecondsSinceEpoch);
+    final stopwatch = Stopwatch()..start();
     final result = await const SnapshotWriter().write(client, snapshot);
+    stopwatch.stop();
     if (result.errors.isNotEmpty) {
       _fail('notice_snapshot_write');
-      companionTestLog.record(
+      _recordSnapshotLog(
         CompanionTestLogKind.error,
         '快照写入失败：${result.errors.join(', ')}',
+        detail: '用时 ${stopwatch.elapsedMilliseconds}ms',
       );
     } else {
-      companionTestLog.record(
+      _recordSnapshotLog(
         CompanionTestLogKind.host,
-        '快照已写：${snapshot.length} 字节',
+        snapshotLogSummary(
+          notices: SharedContextFeed.instance.notices,
+          screen: SharedContextFeed.instance.screen,
+          bytes: utf8.encode(jsonEncode(snapshot)).length,
+        ),
+        detail: '写到 ${result.written} 个工作区 · 用时 ${stopwatch.elapsedMilliseconds}ms',
       );
     }
+  }
+
+  /// Snapshot flushes run every few seconds, so identical outcome lines
+  /// would flood the log (41 identical failures in six minutes). Log a
+  /// snapshot line only when its text changes; the duration rides in the
+  /// detail, which the dedup does not compare. A failure followed by a
+  /// success (or a different error) still logs.
+  void _recordSnapshotLog(CompanionTestLogKind kind, String message, {String? detail}) {
+    if (message == _lastSnapshotLog) return;
+    _lastSnapshotLog = message;
+    companionTestLog.record(kind, message, detail: detail);
   }
 
   /// Screen memory (§4.2). Only runs when a classification exists (which

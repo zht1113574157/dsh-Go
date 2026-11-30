@@ -10,6 +10,7 @@ import 'companion_light.dart';
 import 'companion_memory.dart';
 import 'companion_notice_channel.dart';
 import 'companion_notice_decision.dart';
+import 'companion_test_log.dart';
 
 abstract interface class CompanionNoticeModelTransport {
   bool get configured;
@@ -108,8 +109,9 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
     final key = apiKey().trim();
     if (key.isEmpty) throw const CompanionNoticeFailure('no_key');
     final system = companionContextSystem(profile: profile(), defaultPersona: defaultPersona(), fixedRules: prompt);
+    final input = companionNoticeInput(batch);
     final messages = <Map<String, Object?>>[
-      {'role': 'user', 'content': companionNoticeInput(batch)},
+      {'role': 'user', 'content': input},
     ];
     final body = companionAgentRequestBody(system: system, messages: messages, maxTokens: maxTokens, model: model);
     final id = owner.store.reserveRequest(
@@ -122,6 +124,14 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
     if (id == null) throw const CompanionNoticeFailure('budget');
     final request = _active = CompanionAgentModelRequest(id);
     owner.retainReceipt(request.settled.future);
+    // The input and the raw reply are the two halves of a triage call:
+    // without them a wrong decision cannot be traced. Both go through the
+    // log's sanitize + 200-rune truncation, like every other detail.
+    companionTestLog.record(
+      CompanionTestLogKind.triage,
+      '分流输入：${batch.appName} ${batch.items.length} 条',
+      detail: input,
+    );
     try {
       final message = await request.read(
         client: client(),
@@ -177,6 +187,13 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
           }, partial: partial);
         },
       );
+      if (message != null) {
+        companionTestLog.record(
+          CompanionTestLogKind.triage,
+          '分流输出：${provider ?? 'deepseek'}/${model ?? companionLightModel}',
+          detail: message.content.map((block) => block['text'] as String).join(),
+        );
+      }
       if (!current()) throw const CompanionNoticeFailure('cancelled');
       if (message == null || message.stopReason != 'end_turn' || message.calls.isNotEmpty) {
         throw const CompanionNoticeFailure('model_response');
@@ -187,6 +204,11 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
         fingerprint: fingerprint,
       );
     } on CompanionLightError catch (error) {
+      companionTestLog.record(
+        CompanionTestLogKind.error,
+        '分流模型失败：${_lightFailureLabel(error.failure)}',
+        detail: _httpStatusFromDetail(error.detail),
+      );
       throw CompanionNoticeFailure('model_${error.failure.name}');
     } on FormatException {
       throw const CompanionNoticeFailure('model_response');
@@ -206,4 +228,22 @@ class CompanionNoticeModel implements CompanionNoticeModelTransport {
       }
     }
   }
+}
+
+/// Chinese label for a light-client failure kind, for the test log.
+String _lightFailureLabel(CompanionLightFailure failure) => switch (failure) {
+  CompanionLightFailure.noKey => '没 key',
+  CompanionLightFailure.badKey => 'key 错',
+  CompanionLightFailure.busy => '限速',
+  CompanionLightFailure.network => '网络',
+  CompanionLightFailure.server => '服务端',
+};
+
+/// Only the leading HTTP status code leaves the classifier: the rest
+/// of the error detail can carry a provider error body, which must
+/// never be logged (see the class doc on [CompanionNoticeFailure]).
+String? _httpStatusFromDetail(String? detail) {
+  if (detail == null) return null;
+  final match = RegExp(r'^(\d{3})\b').firstMatch(detail);
+  return match == null ? null : 'HTTP ${match.group(1)}';
 }

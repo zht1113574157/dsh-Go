@@ -138,6 +138,7 @@ class CompanionNoticeTriage {
     }
 
     List<CompanionNoticeDecision> decisions;
+    final stopwatch = Stopwatch()..start();
     try {
       decisions = await model.classify(
         batch,
@@ -153,6 +154,12 @@ class CompanionNoticeTriage {
         rate.failed(_now());
         onFailure(code);
       }
+      if (code != 'cancelled') {
+        companionTestLog.record(
+          CompanionTestLogKind.error,
+          '分流失败：$code，用时 ${stopwatch.elapsedMilliseconds}ms',
+        );
+      }
       // The original batch was removed by takeBatch. Only remaining/new items
       // can be considered when the persistent backoff expires.
       _dirty = true;
@@ -167,6 +174,10 @@ class CompanionNoticeTriage {
       if (!alive()) return;
       deliver(decision);
     }
+    companionTestLog.record(
+      CompanionTestLogKind.triage,
+      '分流完成：${decisions.length} 个决定，用时 ${stopwatch.elapsedMilliseconds}ms',
+    );
     _dirty = true;
   }
 

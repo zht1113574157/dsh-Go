@@ -9,13 +9,13 @@ void main() {
     log.resetForTest();
   });
 
-  test('records entries in order and caps at 200', () {
-    for (var i = 0; i < 201; i++) {
+  test('records entries in order and caps at 400', () {
+    for (var i = 0; i < 401; i++) {
       log.record(CompanionTestLogKind.triage, 'entry $i');
     }
-    expect(log.entries, hasLength(200));
+    expect(log.entries, hasLength(400));
     expect(log.entries.first.message, 'entry 1');
-    expect(log.entries.last.message, 'entry 200');
+    expect(log.entries.last.message, 'entry 400');
   });
 
   test('truncates a long detail to 200 runes', () {

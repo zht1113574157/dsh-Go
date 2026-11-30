@@ -1,4 +1,5 @@
 import 'package:dsh_app/companion/companion_notice_route.dart';
+import 'package:dsh_app/companion/companion_test_log.dart';
 import 'package:dsh_app/companion/companion_state.dart';
 import 'package:dsh_app/state/models_state.dart';
 import 'package:dsh_app/state/provider_keys.dart';
@@ -175,5 +176,24 @@ void main() {
       keys: {},
     );
     expect(route, isNull);
+  });
+
+  test('logs an identical route outcome only once', () async {
+    resetRouteLogDedupForTest();
+    companionTestLog.resetForTest();
+    final providers = [_provider(id: 'custom-a')];
+    const keys = {'custom-a': 'key-a'};
+    await _resolve(providers: providers, keys: keys);
+    await _resolve(providers: providers, keys: keys);
+    final routeEntries =
+        companionTestLog.entries.where((e) => e.kind == CompanionTestLogKind.route).toList();
+    expect(routeEntries, hasLength(1));
+    expect(routeEntries.single.message, contains('route 已选：custom-a/model-a'));
+    // A changed outcome logs again.
+    await _resolve(providers: [_provider(id: 'custom-b')], keys: {'custom-b': 'key-b'});
+    expect(
+      companionTestLog.entries.where((e) => e.kind == CompanionTestLogKind.route).length,
+      2,
+    );
   });
 }

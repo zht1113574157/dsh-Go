@@ -213,6 +213,23 @@ String screenSceneLabel(String scene) => const {
   'news': '看新闻',
 }[scene] ?? scene;
 
+/// One-line snapshot summary for the test log: how many notices (which
+/// apps), which screen entry, and the byte size. Pure, so the log line can
+/// be unit-tested; the host dedups on this text (identical summaries are
+/// not logged twice).
+String snapshotLogSummary({
+  required List<SharedNotice> notices,
+  required SharedScreen? screen,
+  required int bytes,
+}) {
+  final apps = <String>{for (final n in notices) screenAppDisplayName(n.appName)};
+  final noticePart = notices.isEmpty ? '无通知' : '${notices.length} 条通知（${apps.join('、')}）';
+  final screenPart = screen == null
+      ? '无屏幕'
+      : '${screenAppDisplayName(screen.app)}${screen.scene == null ? '' : '（${screenSceneLabel(screen.scene!)}）'}';
+  return '快照已写：$noticePart · 屏幕：$screenPart · $bytes 字节';
+}
+
 String _truncateRunes(String text, int maxRunes) {
   if (text.runes.length <= maxRunes) return text;
   return '${String.fromCharCodes(text.runes.take(maxRunes))}…';

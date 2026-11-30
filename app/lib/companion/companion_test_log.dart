@@ -5,7 +5,7 @@
 // diagnostics bundle. This log records what happened, when, and why, so a
 // test build can be diagnosed from its exported file alone.
 //
-// In-memory ring buffer, max 200 entries, local only, never uploaded.
+// In-memory ring buffer, max 400 entries, local only, never uploaded.
 // Text snippets are truncated to 200 runes and secret-like content
 // (verification codes, passwords) is masked before it is stored.
 // Enabled by the test-log toggle in PersonalAssistantSettings (default on);
@@ -57,7 +57,7 @@ class CompanionTestLogEntry {
 class CompanionTestLog extends ChangeNotifier {
   CompanionTestLog({DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
 
-  static const maxEntries = 200;
+  static const maxEntries = 400;
   static const maxDetailRunes = 200;
 
   final DateTime Function() _clock;

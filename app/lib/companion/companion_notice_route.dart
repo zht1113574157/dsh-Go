@@ -1,4 +1,5 @@
 import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../state/models_state.dart';
@@ -53,6 +54,23 @@ class CompanionNoticeRoute {
   final Map<String, String> headers;
 }
 
+/// Route resolution runs on every refresh, so identical outcome lines
+/// would flood the log (six identical "route 已选" lines in seven
+/// seconds). Log a route line only when its exact text changes; a changed
+/// route, a new skip reason, or a new failure still logs.
+String? _lastRouteMessage;
+
+@visibleForTesting
+void resetRouteLogDedupForTest() {
+  _lastRouteMessage = null;
+}
+
+void _recordRouteOnce(String message) {
+  if (message == _lastRouteMessage) return;
+  _lastRouteMessage = message;
+  companionTestLog.record(CompanionTestLogKind.route, message);
+}
+
 /// Resolves the triage route from the configured custom providers, or null.
 ///
 /// A provider qualifies when it has a stored key in the local vault
@@ -72,29 +90,29 @@ Future<CompanionNoticeRoute?> resolveCompanionNoticeRoute(Ref ref) async {
   try {
     final snapshot = await ref.read(customProvidersProvider.future);
     if (snapshot == null) {
-      companionTestLog.record(CompanionTestLogKind.route, 'route 未选：无渠道快照，走 DeepSeek 默认');
+      _recordRouteOnce('route 未选：无渠道快照，走 DeepSeek 默认');
       return null;
     }
     final keys = await ref.read(providerKeyVaultProvider).readAll();
     if (keys.isEmpty) {
-      companionTestLog.record(CompanionTestLogKind.route, 'route 未选：vault 里没有 key，走 DeepSeek 默认');
+      _recordRouteOnce('route 未选：vault 里没有 key，走 DeepSeek 默认');
       return null;
     }
     final candidates = <CustomProvider>[];
     for (final provider in snapshot.providers) {
       final key = keys[provider.id]?.trim();
       if (key == null || key.isEmpty) {
-        companionTestLog.record(CompanionTestLogKind.route, 'route 跳过渠道 ${provider.id}：vault 里没 key');
+        _recordRouteOnce('route 跳过渠道 ${provider.id}：vault 里没 key');
         continue;
       }
       if (provider.models.isEmpty) {
-        companionTestLog.record(CompanionTestLogKind.route, 'route 跳过渠道 ${provider.id}：没有可用模型');
+        _recordRouteOnce('route 跳过渠道 ${provider.id}：没有可用模型');
         continue;
       }
       // The light client only speaks Chat Completions and Anthropic
       // Messages; a Responses-configured provider cannot be served.
       if (provider.api == ProviderApi.openaiResponses) {
-        companionTestLog.record(CompanionTestLogKind.route, 'route 跳过渠道 ${provider.id}：Responses 协议不走分流');
+        _recordRouteOnce('route 跳过渠道 ${provider.id}：Responses 协议不走分流');
         continue;
       }
       // The engine explicitly saying "not configured" means the vault
@@ -103,13 +121,13 @@ Future<CompanionNoticeRoute?> resolveCompanionNoticeRoute(Ref ref) async {
       // light client actually sends.
       final env = provider.apiKeyEnv;
       if (env != null && env.isNotEmpty && snapshot.credentials[env]?.configured == false) {
-        companionTestLog.record(CompanionTestLogKind.route, 'route 跳过渠道 ${provider.id}：引擎说 key 未配置');
+        _recordRouteOnce('route 跳过渠道 ${provider.id}：引擎说 key 未配置');
         continue;
       }
       candidates.add(provider);
     }
     if (candidates.isEmpty) {
-      companionTestLog.record(CompanionTestLogKind.route, 'route 未选：无合格渠道，走 DeepSeek 默认');
+      _recordRouteOnce('route 未选：无合格渠道，走 DeepSeek 默认');
       return null;
     }
     // Follow the current selection when it names a usable provider.
@@ -119,8 +137,7 @@ Future<CompanionNoticeRoute?> resolveCompanionNoticeRoute(Ref ref) async {
         if (provider.id != selection.provider) continue;
         if (!provider.models.any((m) => m.id == selection.model)) continue;
         final route = _buildRoute(provider, selection.model, keys[provider.id]!.trim());
-        companionTestLog.record(
-          CompanionTestLogKind.route,
+        _recordRouteOnce(
           route == null
               ? 'route 未选：${provider.id} baseUrl 为空，走 DeepSeek 默认'
               : 'route 已选：${route.provider}/${route.model}（${route.protocol}），来自当前选择',
@@ -137,8 +154,7 @@ Future<CompanionNoticeRoute?> resolveCompanionNoticeRoute(Ref ref) async {
       orElse: () => candidates.firstWhere(isAnthropic, orElse: () => candidates.first),
     );
     final route = _buildRoute(provider, provider.models.first.id, keys[provider.id]!.trim());
-    companionTestLog.record(
-      CompanionTestLogKind.route,
+    _recordRouteOnce(
       route == null
           ? 'route 未选：${provider.id} baseUrl 为空，走 DeepSeek 默认'
           : 'route 已选：${route.provider}/${route.model}（${route.protocol}），回落首个合格渠道',
