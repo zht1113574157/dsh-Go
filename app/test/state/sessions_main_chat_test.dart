@@ -78,14 +78,74 @@ Map<String, Object?> _row(String id, {String? title, int updatedAt = 17930000000
   },
 };
 
+/// A mux link that serves `workspace/follow` baselines with an archive set:
+/// the engine marks every replaced companion session archived, so her bound
+/// main conversation may well sit in it (see the comments in
+/// sessions_state.dart).
+class _ArchivedLink implements DshMuxLink {
+  _ArchivedLink(this.archivedIds);
+
+  final List<String> archivedIds;
+  DshMuxFrameHandler? _onFrame;
+
+  @override
+  void start({required DshMuxFrameHandler onFrame, required DshMuxLossHandler onLost}) => _onFrame = onFrame;
+
+  @override
+  void open(String streamId, String endpoint, Map<String, Object?> payload) {
+    if (endpoint == r'$events') {
+      scheduleMicrotask(
+        () => _onFrame?.call({
+          'type': 'item',
+          'streamId': streamId,
+          'value': {'type': 'ready', 'clientId': 'client-1', 'host': {'home': '/home/u'}},
+        }),
+      );
+    } else if (endpoint == 'workspace/follow') {
+      scheduleMicrotask(
+        () => _onFrame?.call({
+          'type': 'item',
+          'streamId': streamId,
+          'value': {
+            'type': 'baseline',
+            'value': {'items': <Object?>[], 'archivedSessionIds': archivedIds, 'pinnedSessionIds': <Object?>[]},
+          },
+        }),
+      );
+    }
+  }
+
+  @override
+  void sendItem(String streamId, Object? value) {}
+
+  @override
+  void endUplink(String streamId) {}
+
+  @override
+  void cancel(String streamId) {}
+
+  @override
+  Future<void> close(int code, String reason) async {}
+}
+
+class _ArchivedCarrier extends FakePluginCarrier {
+  _ArchivedCarrier(this.archivedIds);
+
+  final List<String> archivedIds;
+
+  @override
+  Future<DshMuxLink> openLink(MuxOptions options) async => _ArchivedLink(archivedIds);
+}
+
 class _SshHost {
-  _SshHost([this.id = 'studio']) {
+  _SshHost([this.id = 'studio', FakePluginCarrier? carrierWithLink]) {
+    carrier = carrierWithLink ?? FakePluginCarrier();
     carrier.handlers['session/list'] = (_) => {'items': rows};
     client = DshClient.withCarrier(carrier);
   }
 
   final String id;
-  final carrier = FakePluginCarrier();
+  late final FakePluginCarrier carrier;
   late final DshClient client;
   List<Map<String, Object?>> rows = [];
 }
@@ -165,6 +225,28 @@ void main() {
     });
     await c.read(sessionsProvider.future);
     await _settle();
+    expectMainChat(c);
+  });
+
+  test("her main conversation still lists when the engine marked it archived", () async {
+    final host = _SshHost('studio', _ArchivedCarrier(const ['main-chat']));
+    host.rows = [
+      _row('own', title: 'Release notes'),
+      _row('main-chat', title: 'first words to her'),
+      _row('other-chat', title: 'other character'),
+    ];
+    final c = _container(host);
+    addTearDown(() async {
+      c.dispose();
+      await host.client.close();
+    });
+    await c.read(sessionsProvider.future);
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    // The session list and the drawer scope both filter archived ids; hers
+    // shows through the gate (sessions_state) and stays in the scope's
+    // input, where drawer_view_state lets it through as well.
     expectMainChat(c);
   });
 }

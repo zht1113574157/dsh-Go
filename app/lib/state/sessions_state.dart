@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../companion/companion_state.dart';
+import '../companion/companion_test_log.dart';
 import '../l10n/l10n.dart';
 import '../runtime/runtime_state.dart';
 import 'connection_state.dart';
@@ -343,15 +344,17 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     final companion = ref.read(companionSessionFilterProvider);
     final mainChatId = ref.read(companionChatIdProvider);
     final host = ref.read(activeHostProvider);
+    final rows = _rows();
+    _logMainChatVisibility(mainChatId, rows);
     return ref
         .read(readListCacheProvider)
         .derive(
-          _rows()
+          rows
               .where(
                 (s) =>
                     !s.blank &&
                     !s.isSubagent &&
-                    !_archived.contains(s.sessionId) &&
+                    (!_archived.contains(s.sessionId) || s.sessionId == mainChatId) &&
                     !pendingIds.contains(s.sessionId) &&
                     (!companion(host, s.sessionId) || s.sessionId == mainChatId),
               )
@@ -360,6 +363,32 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
             ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt)),
           _origin,
         );
+  }
+
+  /// Her main conversation's visibility, logged once per changed state:
+  /// which gate holds it back, if any, so a missing drawer row needs no
+  /// guessing. Archived-but-shown is called out: the engine marked every old
+  /// replacement archived (the pre-fix fork archived on each new session),
+  /// and her main conversation still shows through the archive gate.
+  void _logMainChatVisibility(String? mainChatId, List<SessionSummary> rows) {
+    String desc;
+    if (mainChatId == null) {
+      desc = '主对话未显示：当前小屋角色还没有会话绑定（完整模式进小屋发一句即可建立）';
+    } else if (!rows.any((s) => s.sessionId == mainChatId)) {
+      desc = '主对话未显示：绑定 $mainChatId 不在引擎会话列表（旧绑定失效，重进小屋会重建）';
+    } else if (_archives.any((pending) => pending.ids.contains(mainChatId))) {
+      desc = '主对话未显示：$mainChatId 正在归档操作中';
+    } else if (_archived.contains(mainChatId)) {
+      desc = '主对话显示：$mainChatId（此前被引擎标记为归档，已放行）';
+    } else {
+      final row = rows.firstWhere((s) => s.sessionId == mainChatId);
+      desc = row.blank || row.isSubagent
+          ? '主对话未显示：$mainChatId（blank=${row.blank}，子代理=${row.isSubagent}）'
+          : '主对话显示：$mainChatId';
+    }
+    if (desc == _mainChatVisibilityLogged) return;
+    _mainChatVisibilityLogged = desc;
+    companionTestLog.record(CompanionTestLogKind.host, desc);
   }
 
   /// Her main conversation, listed under the name 主对话 instead of the
@@ -1013,3 +1042,6 @@ class CurrentSessionController extends Notifier<String?> {
 }
 
 final currentSessionProvider = NotifierProvider<CurrentSessionController, String?>(CurrentSessionController.new);
+
+/// Last state string logged by SessionsController._logMainChatVisibility.
+String? _mainChatVisibilityLogged;

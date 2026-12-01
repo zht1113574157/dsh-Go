@@ -17,6 +17,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../companion/companion_state.dart';
+import '../companion/companion_test_log.dart';
 import '../l10n/l10n.dart';
 import 'bots_state.dart';
 import 'hosts_state.dart';
@@ -564,9 +565,17 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
   // than flash every conversation.
   final members = workspace?.sessionIds.toSet();
   final archived = registryCurrent && registry.ready ? registry.archivedSessionIds.toSet() : const <String>{};
+  // Her main conversation shows through both gates: the engine marked every
+  // old replacement archived (the pre-fix fork archived on each new
+  // session), and a workspace view holds only its members — neither hides
+  // hers.
+  final mainChatId = ref.watch(companionChatIdProvider);
+  _logMainChatScope(mainChatId, all, archived: archived, members: members);
   final inScope = [
     for (final s in all)
-      if (!archived.contains(s.sessionId) && (members == null || members.contains(s.sessionId))) s,
+      if ((!archived.contains(s.sessionId) || s.sessionId == mainChatId) &&
+          (members == null || members.contains(s.sessionId) || s.sessionId == mainChatId))
+        s,
   ];
   final botOwned = ref.watch(dsBotOwnedSessionsProvider);
   final result = DrawerScope(
@@ -628,6 +637,35 @@ final drawerScopeProvider = Provider<DrawerScope?>((ref) {
   }
   return result;
 });
+
+/// Whether the drawer's scope keeps her main conversation out, logged once
+/// per changed state: the archive and workspace-member gates sit after the
+/// session list's own filters, so a missing drawer row is diagnosed here.
+String? _mainChatScopeLogged;
+void _logMainChatScope(
+  String? mainChatId,
+  List<SessionSummary> all, {
+  required Set<String> archived,
+  required Set<String>? members,
+}) {
+  String desc;
+  if (mainChatId == null) {
+    desc = '抽屉主对话：无绑定（列表层已另行记录）';
+  } else if (!all.any((s) => s.sessionId == mainChatId)) {
+    desc = '抽屉主对话：$mainChatId 不在会话列表上游（见列表层日志）';
+  } else if (archived.contains(mainChatId) && members != null && !members.contains(mainChatId)) {
+    desc = '抽屉主对话：$mainChatId 被引擎标记归档且不在当前工作区，已双双放行显示';
+  } else if (archived.contains(mainChatId)) {
+    desc = '抽屉主对话：$mainChatId 被引擎标记归档，已放行显示';
+  } else if (members != null && !members.contains(mainChatId)) {
+    desc = '抽屉主对话：$mainChatId 不在当前工作区成员中，已放行显示';
+  } else {
+    desc = '抽屉主对话：$mainChatId 正常显示';
+  }
+  if (desc == _mainChatScopeLogged) return;
+  _mainChatScopeLogged = desc;
+  companionTestLog.record(CompanionTestLogKind.host, desc);
+}
 
 /// One block of the drawer list.
 sealed class DrawerBlock {
