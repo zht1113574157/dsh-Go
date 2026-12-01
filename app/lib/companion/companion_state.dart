@@ -371,9 +371,66 @@ final companionSessionsProvider = NotifierProvider<CompanionSessions, Map<String
   CompanionSessions.new,
 );
 
-/// Her conversation on the active host, once she has one.
+const _houseCharacterKey = 'companion_house_character';
+
+/// The character the companion house shows, remembered App-level: her main
+/// conversation follows this character, so a self-installed character's
+/// conversation is her main conversation as much as the bundled whale-girl's
+/// (whose binding sits on the host key). The house page writes it whenever
+/// another character moves in; it survives restarts, so the drawer keeps
+/// pinning hers before the house is opened again.
+class CompanionHouseCharacter extends Notifier<String?> {
+  int _epoch = 0;
+
+  @override
+  String? build() {
+    _epoch++;
+    unawaited(_readSaved(_epoch));
+    return null;
+  }
+
+  Future<void> _readSaved(int epoch) async {
+    String? stored;
+    try {
+      stored = (await SharedPreferences.getInstance()).getString(_houseCharacterKey);
+    } on Object {
+      return; // Unreadable: the house sets it again on its next open.
+    }
+    if (!ref.mounted || epoch != _epoch || stored == null) return;
+    state = stored;
+  }
+
+  /// The house shows [sourceKey]'s character now: hers is this one.
+  void use(String? sourceKey) {
+    if (sourceKey == null || sourceKey == state) return;
+    _epoch++;
+    state = sourceKey;
+    unawaited(_write(sourceKey));
+  }
+
+  Future<void> _write(String sourceKey) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (ref.mounted) await prefs.setString(_houseCharacterKey, sourceKey);
+    } on Object {
+      // Best effort: the in-memory value still holds for this run.
+    }
+  }
+}
+
+final companionHouseCharacterProvider =
+    NotifierProvider<CompanionHouseCharacter, String?>(CompanionHouseCharacter.new);
+
+/// Her conversation on the active host, once she has one: the one of the
+/// character the house shows, whichever that is — the bundled whale-girl's
+/// binding sits on the host key, a self-installed character's on its
+/// character key. Before the house's character is known, the bundled
+/// whale-girl's is hers (the host key), as it always was.
 final companionChatIdProvider = Provider<String?>(
-  (ref) => ref.watch(companionSessionsProvider)[_hostKey(ref.watch(activeHostProvider))]?.sessionId,
+  (ref) => ref.watch(companionSessionsProvider)[_bindingKey(
+        ref.watch(activeHostProvider),
+        ref.watch(companionHouseCharacterProvider) ?? companionBundledCharacterKey,
+      )]?.sessionId,
 );
 
 final companionCharacterChatIdProvider = Provider.family<String?, String?>(

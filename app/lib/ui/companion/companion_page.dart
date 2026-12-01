@@ -1979,6 +1979,9 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     }
     _character = character;
     _characterSourceKey = sourceKey;
+    // Hers is this character now, whichever it is: her main conversation in
+    // the drawer follows it.
+    ref.read(companionHouseCharacterProvider.notifier).use(sourceKey);
     if (changed && _rosterWanted) scheduleMicrotask(() => unawaited(_loadRoster()));
   }
 
