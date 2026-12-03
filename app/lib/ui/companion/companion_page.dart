@@ -224,6 +224,14 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   int _bindingEpoch = 0;
   late bool _boundLight;
   String? get _sessionId => ref.read(companionSessionsProvider.notifier).ofCharacter(ref.read(activeHostProvider), _characterSourceKey)?.sessionId;
+  /// The Full room's own session when its phone tools run on this phone
+  /// (Android with the local engine); their stops are hers too.
+  String? get _localFullSessionId =>
+      !_light &&
+          ref.read(operatingSystemProvider) == 'android' &&
+          ref.read(activeConnectionProvider).value?.isLocal == true
+      ? _sessionId
+      : null;
   bool _sending = false;
   bool _running = false;
   bool _needsAttention = false;
@@ -243,8 +251,10 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   /// What is under the open log (her input, a question of her host's), as laid out.
   double _bottomHeight = _composerRoom;
 ({(CompanionMemoryStore, int, int, String?, String) key, List<({int atMs, CompanionLogEntry entry})> entries})? _savedLightLog;
-  ({(CompanionMemoryStore, int, int, String?, String) key, List<({DateTime at, String text})> lines})?
-  _savedScreenLines;
+  ({
+    (CompanionMemoryStore, int, int, String?, String, String, int) key,
+    List<({String id, DateTime at, String text})> lines,
+  })? _savedScreenLines;
 
   /// What she's doing in her corner (the stage's word for it).
   String _home = 'idle';
@@ -345,6 +355,8 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   CompanionVoiceSource? _ttsSource;
   bool _ttsRanges = false;
   int _ttsSerial = 0;
+  /// The latest voice preparation; only it may set [_ttsReady].
+  int _ttsAttempt = 0;
   String _spokenPrefix = '';
   final Map<String, int> _ttsPending = {};
   // Phone steps of the current reply seen so far, and, while she is on the
@@ -525,6 +537,13 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     ref.listenManual(companionEffectiveVoiceProvider, (_, settings) {
       if (settings != null) unawaited(_prepareVoice(settings));
     }, fireImmediately: true);
+    // Her DeepSeek voice needs a Host or a phone key; try again when either arrives.
+    ref.listenManual(activeConnectionProvider, (_, connection) {
+      if (connection.value != null) _retryDeepSeekVoice();
+    });
+    ref.listenManual(settingsProvider.select((s) => s.apiKey), (_, key) {
+      if (key.trim().isNotEmpty) _retryDeepSeekVoice();
+    });
     _focus.addListener(_refreshMood);
     _input.addListener(_inputChanged);
     _rooms = ref.read(_openRooms)..add(this);
@@ -620,6 +639,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     unawaited(_agentEvents?.cancel());
     _lateUseTimer?.cancel();
     unawaited(_taskSignals?.cancel());
+    _rosterLoads.dispose();
     unawaited(_muxGenerations?.cancel());
     unawaited(_muxStates?.cancel());
     _signals.leave();
@@ -1584,10 +1604,18 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   /// On a call the call reads her words; the room itself stays quiet.
   bool get _voiceOn => _call == null && _ttsReady && (ref.read(companionEffectiveVoiceProvider)?.on ?? false);
 
+  /// Prepares her DeepSeek voice again if it is on but not ready. A voice
+  /// already ready keeps its per-line fallback.
+  void _retryDeepSeekVoice() {
+    if (_ttsReady) return;
+    final voice = ref.read(companionEffectiveVoiceProvider);
+    if (voice != null && voice.on && voice.source == CompanionVoiceSource.deepseek) unawaited(_prepareVoice(voice));
+  }
+
   /// Ready to speak with [settings] (or silent when they are off).
   Future<void> _prepareVoice(CompanionVoiceSettings settings) async {
-    final current = _currentRoom();
-    if (!current()) return;
+    if (!_attachment.isAttached) return;
+    final attempt = ++_ttsAttempt;
     if (!settings.on) {
       _ttsReady = false;
       _hush();
@@ -1603,7 +1631,9 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
       _stage.command('quiet');
     }
     final ready = await preparing;
-    if (current()) _ttsReady = ready;
+    // Only the latest preparation decides. Binding her or another role starts
+    // a new room but changes nothing about whether her voice can speak.
+    if (_attachment.isAttached && attempt == _ttsAttempt) _ttsReady = ready;
   }
 
   /// Reads [text] aloud when her voice is on; false when it isn't (then her
@@ -1628,7 +1658,10 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   /// pill (the room is often behind another app then) stops her voice too.
   void _watchPhoneStops(bool onPhone) {
     if (onPhone) {
-      _phoneStops ??= companionPhoneUserStops(ref.read(phoneChannelProvider).statusChanges).listen((_) => _hush());
+      _phoneStops ??= companionPhoneUserStops(
+        ref.read(phoneChannelProvider).statusChanges,
+        fullSessionId: () => _localFullSessionId,
+      ).listen((_) => _hush());
     } else if (_phoneStops != null) {
       unawaited(_phoneStops!.cancel());
       _phoneStops = null;
@@ -1989,7 +2022,8 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   /// once her page or panel is open, not before: reading holds the pack store.
   List<CompanionRosterEntry> _roster = const [];
   bool _rosterWanted = false;
-  int _rosterLoads = 0;
+  // An open menu sheet is its own route: it rebuilds when the roster arrives.
+  final _rosterLoads = ValueNotifier<int>(0);
 
   Future<void> _loadRoster() async {
     final store = _store;
@@ -2004,7 +2038,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
       if (mounted) {
         setState(() {
           _roster = roster;
-          _rosterLoads++;
+          _rosterLoads.value++;
         });
       }
     } on Object {
@@ -2249,7 +2283,9 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     // She starts a phone step: what she said before it is a whole line.
     final stepped = steps > _phoneSteps;
     _phoneSteps = steps;
-    _watchPhoneStops(running && steps > 0);
+    // Once her phone work starts this room keeps watching it: the person's stop
+    // and the end of her reply arrive in either order.
+    if (running && (steps > 0 || _localFullSessionId != null)) _watchPhoneStops(true);
 
     var stream = _replyStream;
     // A retry gets a new replyId, even for the same user line.
@@ -2752,22 +2788,30 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     ..._lightLineEntries(const [], speaking: _attachment.pendingText),
   ];
 
-  /// What she said about the screen in host session [session], kept on this
-  /// phone: the session never had these, so the full-mode log puts them
-  /// between its turns.
-  List<({DateTime at, String text})> _screenLines(String session) {
+  List<({String id, DateTime at, String text})> _screenLines(String session) {
     final store = _memoryOwner?.store;
     if (store == null) return const [];
     final role = _attachment.characterId;
     final archive = store.archive;
-    final key = (store, archive['next_seq']! as int, archive['control_revision']! as int, role, session);
+    final phone = store.lightSessionId;
+    final binding = ref.read(companionSessionsProvider.notifier)
+        .ofCharacter(ref.read(activeHostProvider), _characterSourceKey);
+    final afterSeq = binding != null && binding.sessionId == session && binding.memoryArchiveId == archive['id']
+        ? binding.phoneScreenAfterSeq
+        : 0;
+    final key = (store, archive['next_seq']! as int, archive['control_revision']! as int, role, session, phone, afterSeq);
     final previous = _savedScreenLines;
     if (previous != null && previous.key == key) return previous.lines;
     final lines = [
-      for (final row in store.messages())
-        if (companionScreenLineIn(row['id']! as String, session) && row['character_id'] == role)
-          (at: DateTime.fromMillisecondsSinceEpoch(row['said_at_utc']! as int, isUtc: true), text: row['text']! as String),
-    ]..sort((a, b) => a.at.compareTo(b.at));
+      for (final row in store.screenMessagesForLog(
+        hostSessionId: session, phoneSessionId: phone, characterId: role, phoneAfterSeq: afterSeq,
+      ))
+        (
+          id: row['id']! as String,
+          at: DateTime.fromMillisecondsSinceEpoch(row['said_at_utc']! as int, isUtc: true),
+          text: row['text']! as String,
+        ),
+    ];
     _savedScreenLines = (key: key, lines: lines);
     return lines;
   }
@@ -2793,7 +2837,11 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
               chat.items,
               emotions: _moves.emotionLabels,
               actions: _moves.actionLabels,
-              asides: _screenLines(id),
+              phoneScreenLines: _screenLines(id),
+              hostScreenLineIds: {
+                for (final event in controller.events.whereType<AssistantMessageEvent>())
+                  if (event.message.id.startsWith(companionScreenLinePrefix)) event.message.id,
+              },
               artifacts: ref.watch(sessionArtifactsProvider(id)),
               olderToCome: chat.hasMoreHistory,
             ),
@@ -3297,6 +3345,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   void _openScreen() {
     final screen = ref.read(companionScreenObserverProvider);
     unawaited(screen.refresh());
+    final memory = _openMemory();
     unawaited(
       showAppSheet<void>(
         context,
@@ -3383,6 +3432,14 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
                             );
                           },
                         ),
+                        // What they watched together becomes her shared memories and diary; off keeps only her lines.
+                        FutureBuilder<CompanionMemoryOwner>(
+                          future: memory,
+                          builder: (sheet, snapshot) => switch (snapshot.data) {
+                            final owner? => _ScreenMemorySwitch(owner),
+                            _ => const SizedBox.shrink(),
+                          },
+                        ),
                       ],
                     ),
                     Padding(
@@ -3456,17 +3513,20 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
         // Scrolls on a short screen instead of overflowing.
         builder: (sheet) => SafeArea(
           top: false,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _panelHeader(context.l10n),
-                ..._panel(context.l10n, (action, {stage = false}) {
-                  Navigator.of(sheet).pop();
-                  action();
-                }, tiles: true),
-              ],
+          child: ValueListenableBuilder<int>(
+            valueListenable: _rosterLoads,
+            builder: (_, _, _) => SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _panelHeader(context.l10n),
+                  ..._panel(context.l10n, (action, {stage = false}) {
+                    Navigator.of(sheet).pop();
+                    action();
+                  }, tiles: true),
+                ],
+              ),
             ),
           ),
         ),
@@ -3529,7 +3589,8 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
             label: l10n.companionMenuVoice,
             onTap: () => run(
               () => unawaited(
-                Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const CompanionVoicePage())),
+                Navigator.of(context)
+                    .push(MaterialPageRoute<void>(builder: (_) => CompanionVoicePage(beforePreview: _hush))),
               ),
             ),
           ),
@@ -3561,7 +3622,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
         children: [
           for (final entry in _roster)
             CompanionRosterRow(
-              key: ValueKey('roster-${entry.key}-$_rosterLoads'),
+              key: ValueKey('roster-${entry.key}-${_rosterLoads.value}'),
               name: entry.active ? _name(l10n) : entry.character.name ?? l10n.companionDefaultName,
               active: entry.active,
               cover: entry.cover,
@@ -3789,12 +3850,18 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
 
   Future<void> _restart() async {
     final l10n = context.l10n;
+    final current = _currentRoom();
     final ok = await _confirm(l10n.companionMenuRestart, l10n.companionMenuRestartLightConfirm);
-    if (!ok || !mounted || !_attachment.isAttached) return;
+    if (!ok || !mounted || !current()) return;
     _hush();
     _settleTimer?.cancel();
-    await _attachment.restart();
-    if (!mounted || !_attachment.isAttached) return;
+    try {
+      await _attachment.restart();
+    } on Object catch (error) {
+      if (mounted && current()) failed(error);
+      return;
+    }
+    if (!mounted || !current()) return;
     setState(() {
       _running = false;
       _myLine = null;
@@ -4832,4 +4899,44 @@ class _RenderMeasured extends RenderProxyBox {
     _said = height;
     WidgetsBinding.instance.addPostFrameCallback((_) => onHeight(height));
   }
+}
+
+/// 看屏时的事也记住. A choice that could not be saved is said here, in the
+/// sheet (a page snackbar would sit under it), and only the latest change
+/// decides what it says. The choice itself already holds for this run.
+class _ScreenMemorySwitch extends StatefulWidget {
+  const _ScreenMemorySwitch(this.owner);
+
+  final CompanionMemoryOwner owner;
+
+  @override
+  State<_ScreenMemorySwitch> createState() => _ScreenMemorySwitchState();
+}
+
+class _ScreenMemorySwitchState extends State<_ScreenMemorySwitch> {
+  bool _notSaved = false;
+  int _attempt = 0;
+
+  Future<void> _change(bool on) async {
+    final attempt = ++_attempt;
+    var saved = true;
+    try {
+      await widget.owner.setScreenMemoryEnabled(on);
+    } on Object {
+      saved = false;
+    }
+    if (mounted && attempt == _attempt) setState(() => _notSaved = !saved);
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.owner,
+    builder: (context, _) => SettingsSwitchTile(
+      tinted: false,
+      title: context.l10n.companionScreenMemory,
+      subtitle: _notSaved ? context.l10n.companionScreenMemoryNotSaved : context.l10n.companionScreenMemoryHint,
+      value: widget.owner.screenMemoryEnabled,
+      onChanged: (on) => unawaited(_change(on)),
+    ),
+  );
 }

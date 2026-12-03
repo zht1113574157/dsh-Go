@@ -1,0 +1,1257 @@
+package io.github.ccch1mneyyy.dsh_app.phone.runtime
+
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneAction
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneScreen
+import io.github.ccch1mneyyy.dsh_app.phone.Json
+import io.github.ccch1mneyyy.dsh_app.phone.ScreenSnapshot
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.Box
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.FormattedScreen
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.ScreenElement
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.ScreenFormat
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.ScreenInput
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.UiNode
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.UiWindow
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.WindowKind
+import io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundRuntime
+import io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundTree
+import io.github.ccch1mneyyy.dsh_app.phone.background.Element
+import io.github.ccch1mneyyy.dsh_app.phone.background.ElementBounds
+import io.github.ccch1mneyyy.dsh_app.phone.background.Region
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillPostconditions
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillScriptCompiler
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneTaskTrace
+import org.junit.Assert.*
+import org.junit.Test
+
+class PhoneInterpreterTest {
+    private val bounds = Box(0, 0, 400, 800)
+    private fun button(text: String, y: Int = 20) = UiNode(text = text, clickable = true,
+        bounds = Box(20, y, 380, y + 50))
+    private fun frame(id: String = "s1", pkg: String = "example.app", complete: Boolean = true,
+                      nodes: List<UiNode> = listOf(button("next"))): RuntimeFrame {
+        val windows = listOf(UiWindow(1, WindowKind.APP, pkg, null, bounds,
+            UiNode(bounds = bounds, children = nodes)))
+        val formatted = ScreenFormat.format(ScreenInput(id, "Example", pkg, 400, 800, false, windows))
+        return RuntimeFrame(ScreenSnapshot(id, formatted.text, "Example", pkg), formatted,
+            ScreenFormat.observationKeys(windows), complete)
+    }
+    private fun tap(text: String = "next", expect: PlanCondition? = null, optional: Boolean = false) =
+        PlanStep(PlanAction.Tap(PlanSelector.Literal(text = text)), expect, optional)
+
+    private class Host(var current: RuntimeFrame) : RuntimeHost {
+        var now = 0L
+        var interruptCheckAt: Int? = null
+        var dispatchFrameNullAt: Int? = null
+        var interruptObserveAt: Int? = null
+        var interruptDispatchAt: Int? = null
+        var interruptAwaitAt: Int? = null
+        var interruptReference = false
+        var platformFailureAt: Int? = null
+        var interruptDelay = 0L
+        var awaits = 0
+        var observes = 0
+        var checks = 0
+        var haltAtCheck: Int? = null
+        var observeFailure: RuntimeStop? = null
+        var dispatchFailure: RuntimeStop? = null
+        var dispatchObservation: (() -> RuntimeFrame?)? = null
+        var collection: String? = null
+        var observeTreeNodes: Long? = null
+        var observeWaitEvents: Long? = 0
+        var dispatchTreeNodes: Long? = null
+        var waitEvents: Long? = null
+        val actions = mutableListOf<PlanAction>()
+        val targets = mutableListOf<Int?>()
+        val references = mutableMapOf(current.snapshot.id to current)
+        val nextFrames = ArrayDeque<RuntimeFrame>()
+        val referenceActionCounts = mutableListOf<Int>()
+        override fun nowMs() = now
+        override fun check(): RuntimeStop? {
+            checks++
+            if (checks == interruptCheckAt) interrupt()
+            return if (checks == haltAtCheck) RuntimeStop(PlanOutcome.STOPPED, "paused") else null
+        }
+        override fun observe(): RuntimeDispatch {
+            observes++
+            now += 2
+            if (observes == interruptObserveAt) interrupt()
+            return observeFailure?.let { RuntimeDispatch(it.outcome, message = it.message) }
+                ?: RuntimeDispatch(frame = current, waitEventCount = observeWaitEvents, treeNodeVisits = observeTreeNodes)
+        }
+        override fun reference(screenId: String): RuntimeFrame? {
+            if (interruptReference) interrupt()
+            referenceActionCounts += actions.size
+            return references[screenId]
+        }
+        override fun dispatch(action: PlanAction, frame: RuntimeFrame?, target: ScreenElement?, wait: RuntimeWait): RuntimeDispatch {
+            actions += action
+            targets += target?.id
+            now += 3
+            if (actions.size == interruptDispatchAt) interrupt()
+            if (actions.size == platformFailureAt) throw IllegalStateException("disconnected")
+            dispatchObservation?.let { wait.onDispatchObservation?.invoke(it()) }
+            dispatchFailure?.let { return RuntimeDispatch(it.outcome, current, it.message) }
+            wait.onBeforeDispatch?.invoke(current)
+            if (nextFrames.isNotEmpty()) current = nextFrames.removeFirst()
+            // Driver snapshots may replace the reference cache; plans already bound their ids.
+            references.clear()
+            references[current.snapshot.id] = current
+            return await(current, wait).copy(output = collection.takeIf { action is PlanAction.Collect },
+                frame = current.takeUnless { actions.size == dispatchFrameNullAt })
+        }
+        private fun interrupt(): Nothing {
+            now += interruptDelay
+            throw InterruptedException()
+        }
+        override fun await(frame: RuntimeFrame, wait: RuntimeWait): RuntimeDispatch {
+            awaits++
+            if (awaits == interruptAwaitAt) interrupt()
+            val check = wait.condition?.invoke(current)
+            val delay = if (check == ConditionCheck.Pending) wait.timeoutMs ?: 20 else 5L
+            val waited = minOf(delay, wait.remainingMs())
+            now += waited
+            return RuntimeDispatch(frame = current, waitMs = waited,
+                waitedFor = if (check == ConditionCheck.Pending) WaitedFor.TIMEOUT
+                    else if (check != null) WaitedFor.EXPECT else WaitedFor.STABLE,
+                waitEventCount = waitEvents, treeNodeVisits = dispatchTreeNodes)
+        }
+    }
+    private fun execute(host: Host, vararg steps: PlanStep, budget: Long = 1_000, legacy: Boolean = false) =
+        PhoneInterpreter(host).run(PhonePlan(steps.toList()), { budget - host.now }, legacy)
+    @Test fun numberedBackgroundRowsKeepTheirWireIdentityAfterReordering() =
+        reorderedBackgroundNumber(shortWireEqualsDisplay = false)
+
+    @Test fun aBackgroundWireNameEqualToAnotherDisplayNameStillBindsByIdentity() =
+        reorderedBackgroundNumber(shortWireEqualsDisplay = true)
+
+    private fun reorderedBackgroundNumber(shortWireEqualsDisplay: Boolean) {
+        val raw = "x".repeat(47) + "1234567890123"
+        val first = if (shortWireEqualsDisplay) BackgroundTree.cap(
+            BackgroundTree.label(raw, "", filled = false, password = false, secret = false)) else raw
+        val second = if (shortWireEqualsDisplay) raw else "x".repeat(47) + "1234567890124"
+        val before = backgroundFrame("b1", listOf(first, second))
+        val after = backgroundFrame("b2", listOf(second, first))
+        val wanted = before.formatted.element(2)!!.fullText
+        assertNotEquals(wanted, before.formatted.element(3)!!.fullText)
+        assertEquals(before.formatted.element(2)!!.label, before.formatted.element(3)!!.label)
+        assertTrue(PhoneSelector.resolve(PlanSelector.Literal(text = before.formatted.element(2)!!.label),
+            before.formatted) is SelectorResolution.Ambiguous)
+        val host = Host(before).apply { nextFrames += after }
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Tap(PlanSelector.Literal(text = "Sort"))),
+            PlanStep(PlanAction.Tap(PlanSelector.Id("b1", 2)))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        val selected = after.formatted.element(checkNotNull(host.targets.last()))!!
+        val diagnostic = "outcome=${result.outcome}, targets=${host.targets}, wanted=$wanted, selected=${selected.fullText}, " +
+            "resolved=${result.steps.last().resolved}"
+        assertEquals(diagnostic, PlanOutcome.DONE, result.outcome)
+        assertEquals(diagnostic, 2, host.actions.size)
+        assertEquals(diagnostic, 1, host.observes)
+        assertEquals(diagnostic, listOf(0), host.referenceActionCounts)
+        assertEquals(diagnostic, wanted, selected.fullText)
+        assertEquals(diagnostic, 3, selected.id)
+        result.steps.last().resolved?.let { recorded ->
+            val serialized = recorded.toJson()
+            assertEquals(wanted, serialized["text"])
+            assertTrue(serialized.keys.all { it in setOf("text", "desc", "view_id", "role", "in", "index") })
+            val roundTrip = PhoneSelector.resolve(parsedLiteral(recorded), before.formatted)
+            assertEquals(2, (roundTrip as SelectorResolution.Found).element.id)
+        }
+        assertBackgroundReplay(plan, result, before, after, wanted, allowMissingResolution = shortWireEqualsDisplay)
+    }
+
+
+    @Test fun equalWireAndPublicOrdinalsCannotHideAnAliasInARecordedTarget() {
+        val raw = "x".repeat(47) + "1234567890123"
+        val short = BackgroundTree.cap(BackgroundTree.label(raw, "", filled = false, password = false, secret = false))
+        val before = backgroundFrame("b1", listOf(short, raw, short))
+        val after = backgroundFrame("b2", listOf(raw, short, short))
+        val host = Host(before)
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Tap(PlanSelector.Id("b1", 2)))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(2), host.targets)
+        assertEquals(1, host.observes)
+        assertEquals(short, before.formatted.element(2)!!.fullText)
+        assertEquals(before.formatted.element(2)!!.label, before.formatted.element(3)!!.label)
+        assertBackgroundReplay(plan, result, after, null, short, allowMissingResolution = true)
+    }
+
+    @Test fun ordinaryBackgroundOrdinalsRemainAvailableToTheRealCompiler() {
+        val before = backgroundFrame("b1", listOf("Same", "Other", "Same"))
+        val after = backgroundFrame("b2", listOf("Other", "Same", "Same"))
+        val host = Host(before)
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Tap(PlanSelector.Id("b1", 4)))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(4), host.targets)
+        assertEquals(1, host.observes)
+        assertBackgroundReplay(plan, result, after, null, "Same", allowMissingResolution = false)
+    }
+
+    @Test fun anAliasOutsideTheBoundScopeDoesNotDiscardARecordedTarget() {
+        val raw = "x".repeat(47) + "1234567890123"
+        val wire = BackgroundTree.label(raw, "", filled = false, password = false, secret = false)
+        val short = BackgroundTree.cap(wire)
+        fun page(id: String, reversed: Boolean): RuntimeFrame {
+            val rows = listOf("Left" to short, "Right" to wire).let { if (reversed) it.reversed() else it }
+            val elements = rows.flatMapIndexed { index, row ->
+                val top = 80 + index * 240
+                listOf(Element(index * 2 + 1, "列表", row.first, Region.MIDDLE, isScrollable = true,
+                    bounds = ElementBounds(0, top, 400, top + 200), packageName = "example.app"),
+                    Element(index * 2 + 2, "按钮", row.second, Region.MIDDLE, indent = 1,
+                        viewId = "example.app:id/row", bounds = ElementBounds(0, top + 20, 400, top + 70),
+                        packageName = "example.app"))
+            } + listOf(Element(5, "文本", "Other 5", Region.MIDDLE,
+                bounds = ElementBounds(0, 600, 400, 650), packageName = "example.app"),
+                Element(6, "文本", "Other 6", Region.MIDDLE,
+                    bounds = ElementBounds(0, 700, 400, 750), packageName = "example.app"))
+            val text = BackgroundTree.render(id, "Example", true, false, elements,
+                background = true, poorTree = false, overflow = 0, detailed = true, treeComplete = true)
+            return BackgroundRuntime.frame(ScreenSnapshot(id, text, "Example", "example.app"), elements.map {
+                BackgroundRuntime.Fact(it, clickable = it.role == "按钮", longClickable = false, focused = false)
+            }, complete = true, hidden = 0, portrait = true, keyboardUp = false)
+        }
+        val before = page("b1", reversed = false)
+        val after = page("b2", reversed = true)
+        val host = Host(before)
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Tap(PlanSelector.Id("b1", 2)))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(2), host.targets)
+        assertEquals(1, host.observes)
+        assertEquals(before.formatted.element(2)!!.label, before.formatted.element(4)!!.label)
+        assertBackgroundReplay(plan, result, after, null, short, allowMissingResolution = false)
+    }
+
+    private fun assertBackgroundReplay(plan: PhonePlan, recorded: PhonePlanResult,
+                                       initial: RuntimeFrame, afterFirstAction: RuntimeFrame?,
+                                       wantedWire: String, allowMissingResolution: Boolean) {
+        val prepared = PhoneSkillScriptCompiler.prepareRun(plan, recorded).record
+        val script = prepared.script
+        if (script == null) {
+            assertTrue("unexpected missing script: " + prepared.rejection, allowMissingResolution)
+            assertEquals(PhoneSkillScriptCompiler.Reason.MISSING_RESOLUTION, prepared.rejection)
+            assertNull(recorded.steps.last().resolved)
+            return
+        }
+        assertNull(prepared.rejection)
+        val host = Host(initial).apply { afterFirstAction?.let { nextFrames += it } }
+        val replay = PhoneInterpreter(host).run(script.bind(emptyMap()), { 1_000L - host.now })
+        val diagnostic = "recorded=" + recorded.steps.last().resolved + ", replay=" + replay.outcome +
+            ", targets=" + host.targets + ", wanted=" + wantedWire
+        assertEquals(diagnostic, PlanOutcome.DONE, replay.outcome)
+        assertEquals(diagnostic, plan.steps.size, host.actions.size)
+        assertEquals(diagnostic, 1, host.observes)
+        val selected = host.current.formatted.element(checkNotNull(host.targets.last()))!!
+        assertEquals(diagnostic, wantedWire, selected.fullText)
+    }
+
+    @Test fun anOldBackgroundWireLiteralStillFindsTheVisibleRowAndCannotProveGone() {
+        val current = backgroundFrame("b1", listOf("x".repeat(47) + "1234567890123", "Other row"))
+        val wire = current.formatted.element(2)!!.fullText
+        val document = Json.write(mapOf("screen" to "background", "steps" to listOf(mapOf(
+            "do" to "tap", "on" to mapOf("text" to wire, "view_id" to "example.app:id/row", "role" to "button")))))
+        val selector = (PhonePlanParser.parse(document).steps.single().action as PlanAction.Tap).on as PlanSelector.Literal
+        val resolved = PhoneSelector.resolve(selector, current.formatted)
+        val gone = RuntimeConditions.check(PlanCondition.Gone(selector), current, null)
+        val diagnostic = "wire=$wire, displayed=${current.formatted.element(2)!!.label}, resolution=$resolved, gone=$gone"
+        assertTrue(current.complete)
+        assertEquals(wire, selector.text)
+        assertNotEquals(wire, current.formatted.element(2)!!.label)
+        assertTrue(diagnostic, resolved is SelectorResolution.Found)
+        assertEquals(2, (resolved as SelectorResolution.Found).element.id)
+        assertEquals(diagnostic, ConditionCheck.Pending, gone)
+    }
+
+    @Test fun collidingBackgroundDisplayNamesKeepAmbiguityAndAllLiteralFilters() {
+        val current = backgroundFrame("b1", listOf("x".repeat(47) + "1234567890123", "x".repeat(47) + "1234567890124"))
+        val selector = PlanSelector.Literal(text = current.formatted.element(2)!!.label,
+            role = "button", viewId = "example.app:id/row", within = PlanSelector.Literal(text = "Rows"))
+        val result = PhoneSelector.resolve(selector, current.formatted) as SelectorResolution.Ambiguous
+        assertEquals(listOf(2, 3), result.candidates.map { it.id })
+        for (wrong in listOf(selector.copy(role = "heading"), selector.copy(desc = "unknown"),
+            selector.copy(viewId = "example.app:id/other"), selector.copy(within = PlanSelector.Literal(text = "Missing")))) {
+            assertSame(SelectorResolution.NotFound, PhoneSelector.resolve(wrong, current.formatted))
+        }
+    }
+
+    @Test fun mainScreenFullTextDoesNotBecomeAnAlternativeName() {
+        val current = frame(nodes = listOf(UiNode(className = "android.widget.EditText", hint = "Search",
+            text = "kept value", editable = true, bounds = Box(0, 100, 300, 150))))
+        val element = current.formatted.elements.single()
+        assertNotEquals(element.label, element.fullText)
+        assertTrue(PhoneSelector.resolve(PlanSelector.Literal(text = element.label), current.formatted) is SelectorResolution.Found)
+        assertSame(SelectorResolution.NotFound, PhoneSelector.resolve(PlanSelector.Literal(text = element.fullText), current.formatted))
+    }
+
+    @Test fun backgroundWireOrdinalsAndSerializedDisplayOrdinalsKeepTheirOwnPredicates() {
+        val raw = "x".repeat(47) + "1234567890123"
+        val short = BackgroundTree.cap(BackgroundTree.label(raw, "", filled = false, password = false, secret = false))
+        val before = backgroundFrame("b1", listOf(short, raw, short))
+        val after = backgroundFrame("b2", listOf(short, short, raw))
+        val bound = checkNotNull(PhoneSelector.bind(PlanSelector.Id("b1", 4), "b1", before.formatted))
+        val roundTrip = PhoneSelector.resolve(parsedLiteral(bound), before.formatted) as SelectorResolution.Found
+        assertEquals(4, roundTrip.element.id)
+        val selected = PhoneSelector.resolve(bound, after.formatted) as SelectorResolution.Found
+        assertEquals("bound=$bound, selected=${selected.element.fullText}", short, selected.element.fullText)
+        assertEquals(3, selected.element.id)
+    }
+
+    @Test fun numberedBackgroundScopesAndSatisfiedConditionsKeepPublicLiteralEquality() {
+        val current = backgroundFrame("b1", listOf("One", "Two"))
+        val scoped = PhoneSelector.resolve(PlanSelector.Literal(text = "One", within = PlanSelector.Id("b1", 1)),
+            current.formatted, "b1") as SelectorResolution.Found
+        assertEquals(parsedLiteral(scoped.resolved), scoped.resolved)
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Wait(PlanCondition.Exists(PlanSelector.Id("b1", 2))),
+            expect = PlanCondition.Exists(PlanSelector.Id("b1", 3)))), PhoneScreen.BACKGROUND)
+        val host = Host(current)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(0, host.actions.size)
+        assertEquals(1, host.observes)
+        for (condition in listOf(result.steps.single().satisfiedExpect, result.steps.single().satisfiedUntil)) {
+            val literal = (condition as PlanCondition.Exists).selector as PlanSelector.Literal
+            assertEquals(parsedLiteral(literal), literal)
+            assertEquals(ConditionCheck.Met, RuntimeConditions.check(condition, current, null))
+        }
+    }
+
+    @Test fun aPublishedGoneConditionMustStillHoldAfterBackgroundNameProjection() {
+        val raw = "x".repeat(47) + "1234567890123"
+        val short = BackgroundTree.cap(BackgroundTree.label(raw, "", filled = false, password = false, secret = false))
+        val before = backgroundFrame("b1", listOf(short, raw))
+        val after = backgroundFrame("b2", listOf(raw))
+        val host = Host(before).apply { nextFrames += after }
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Tap(PlanSelector.Literal(text = "Sort")),
+            expect = PlanCondition.Gone(PlanSelector.Id("b1", 2)))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(1, host.actions.size)
+        assertEquals(1, host.observes)
+        val published = result.steps.single().satisfiedExpect
+        val actual = published?.let { RuntimeConditions.check(it, after, before) }
+        assertTrue("published=$published, actual=$actual", published == null || actual == ConditionCheck.Met)
+    }
+
+    @Test fun aPublishedUntilConditionMustStillHoldAfterBackgroundNameProjection() {
+        val raw = "x".repeat(47) + "1234567890123"
+        val short = BackgroundTree.cap(BackgroundTree.label(raw, "", filled = false, password = false, secret = false))
+        val before = backgroundFrame("b1", listOf(raw, short))
+        val after = backgroundFrame("b2", listOf(short))
+        val host = Host(before).apply { nextFrames += after }
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Tap(PlanSelector.Literal(text = "Sort"))),
+            PlanStep(PlanAction.Wait(PlanCondition.Exists(PlanSelector.Id("b1", 3))))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(1, host.actions.size)
+        assertEquals(2, host.observes)
+        val published = result.steps.last().satisfiedUntil
+        val actual = published?.let { RuntimeConditions.check(it, after, before) }
+        assertTrue("published=$published, actual=$actual", published == null || actual == ConditionCheck.Met)
+    }
+
+    @Test fun learnedBackgroundResultsCannotFinishReplayAtAnUnchangedDisplayAlias() {
+        val raw = "x".repeat(47) + "1234567890123"
+        val short = BackgroundTree.cap(BackgroundTree.label(raw, "", filled = false, password = false, secret = false))
+        val before = backgroundFrame("b1", listOf(raw))
+        val after = backgroundFrame("b2", listOf(short))
+        assertEquals(before.formatted.element(2)!!.label, after.formatted.element(2)!!.label)
+        assertNotEquals(before.formatted.element(2)!!.fullText, after.formatted.element(2)!!.fullText)
+        val plans = compiledBackgroundTap(before, after)
+        val outcomes = plans.flatMap { plan -> listOf(before, after).map { observed ->
+            val host = Host(before).apply { dispatchObservation = { before }; nextFrames += observed }
+            val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+            assertEquals(1, host.actions.size)
+            assertEquals(1, host.observes)
+            assertEquals(1, host.awaits)
+            result.outcome
+        } }
+        assertEquals(listOf(PlanOutcome.EXPECT_FAILED, PlanOutcome.DONE,
+            PlanOutcome.EXPECT_FAILED, PlanOutcome.DONE), outcomes)
+        for (plan in plans) {
+            val condition = checkNotNull(plan.steps.single().expect)
+            assertEquals(ConditionCheck.Pending, RuntimeConditions.check(condition, before, before))
+            assertEquals(ConditionCheck.Met, RuntimeConditions.check(condition, after, before))
+        }
+    }
+
+    @Test fun aBackgroundNextTargetUsesItsPublishedAppearancePredicate() {
+        val raw = "x".repeat(47) + "1234567890123"
+        val short = BackgroundTree.cap(BackgroundTree.label(raw, "", filled = false, password = false, secret = false))
+        val before = backgroundFrame("b1", listOf(raw))
+        val after = backgroundFrame("b2", listOf(short))
+        val target = PlanSelector.Literal(text = "Sort")
+        val next = PlanSelector.Literal(text = short, viewId = "example.app:id/row", role = "button")
+        val facts = PhoneSkillPostconditions.observe(PlanAction.Tap(target), target, next, before, after)
+        val published = facts.map { if (it is PlanCondition.Exists)
+            PlanCondition.Exists(parsedLiteral(it.selector as PlanSelector.Literal)) else it }
+        assertTrue(published.toString(), published.all {
+            RuntimeConditions.check(it, before, before) == ConditionCheck.Pending &&
+                RuntimeConditions.check(it, after, before) == ConditionCheck.Met
+        })
+        assertTrue(PlanCondition.Changed in published)
+        for (action in listOf(PlanAction.Read, PlanAction.Open(OpenTarget.App("example.app")))) {
+            val current = PhoneSkillPostconditions.observe(action, null, next, before, after).first() as PlanCondition.Exists
+            val publicCurrent = PlanCondition.Exists(parsedLiteral(current.selector as PlanSelector.Literal))
+            assertEquals(ConditionCheck.Met, RuntimeConditions.check(publicCurrent, before, null))
+            assertEquals(ConditionCheck.Met, RuntimeConditions.check(publicCurrent, after, before))
+        }
+    }
+
+    @Test fun anOrdinaryNewBackgroundResultRemainsAConcreteReplayCondition() {
+        val before = backgroundFrame("b1", listOf("Loading"))
+        val after = backgroundFrame("b2", listOf("Ready"))
+        for (plan in compiledBackgroundTap(before, after)) {
+            val condition = checkNotNull(plan.steps.single().expect)
+            assertTrue(condition.toString(), condition is PlanCondition.Exists)
+            assertEquals(ConditionCheck.Pending, RuntimeConditions.check(condition, before, before))
+            assertEquals(ConditionCheck.Met, RuntimeConditions.check(condition, after, before))
+        }
+    }
+
+    private fun compiledBackgroundTap(before: RuntimeFrame, after: RuntimeFrame): List<PhonePlan> {
+        val host = Host(before).apply { dispatchObservation = { before }; nextFrames += after }
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Tap(PlanSelector.Literal(text = "Sort")))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(1, host.actions.size)
+        assertEquals(1, host.observes)
+        assertEquals(1, host.awaits)
+        val actual = result.steps.single()
+        assertTrue(actual.targetRecordable)
+        val prepared = PhoneSkillScriptCompiler.prepareRun(plan, result).record
+        val trace = PhoneTaskTrace.Snapshot(PhoneTaskTrace.OwnerKey(1, 1), listOf(
+            PhoneTaskTrace.Step(PhoneTaskTrace.Action.TAP, plan.screen, PhoneTaskTrace.Role.BUTTON, null,
+                PhoneTaskTrace.Receipt.RETURNED_OK, postObservationAvailable = actual.packageAfter != null)),
+            ended = true, eligible = true, gap = null)
+        val direct = PhoneSkillScriptCompiler.compile(trace, listOf(PhoneSkillScriptCompiler.Run(plan, result,
+            mapOf(1 to PhoneSkillScriptCompiler.Observation(actual.packageAfter, actual.satisfiedExpect)))))
+        assertNull(prepared.rejection)
+        assertTrue(direct.toString(), direct is PhoneSkillScriptCompiler.Result.Ready)
+        return listOf(checkNotNull(prepared.script), (direct as PhoneSkillScriptCompiler.Result.Ready).script)
+            .map { it.bind(emptyMap()) }
+    }
+
+    private fun parsedLiteral(selector: PlanSelector.Literal): PlanSelector.Literal =
+        (PhonePlanParser.parse(Json.write(mapOf("screen" to "background", "steps" to listOf(mapOf(
+            "do" to "tap", "on" to selector.toJson()))))).steps.single().action as PlanAction.Tap).on as PlanSelector.Literal
+
+    private fun backgroundFrame(id: String, rawRows: List<String>): RuntimeFrame {
+        val elements = listOf(Element(1, "列表", "Rows", Region.MIDDLE, isScrollable = true,
+            bounds = ElementBounds(0, 80, 400, 300), packageName = "example.app")) +
+            rawRows.mapIndexed { index, raw -> Element(index + 2, "按钮",
+                BackgroundTree.label(raw, "", filled = false, password = false, secret = false), Region.MIDDLE, indent = 1,
+                viewId = "example.app:id/row", bounds = ElementBounds(0, 100 + index * 60, 400, 150 + index * 60),
+                packageName = "example.app") } + listOf(
+                Element(rawRows.size + 2, "按钮", "Sort", Region.MIDDLE, bounds = ElementBounds(0, 400, 400, 450), packageName = "example.app"),
+                Element(rawRows.size + 3, "文本", "Other 5", Region.MIDDLE, bounds = ElementBounds(0, 500, 400, 550), packageName = "example.app"),
+                Element(rawRows.size + 4, "文本", "Other 6", Region.MIDDLE, bounds = ElementBounds(0, 600, 400, 650), packageName = "example.app"))
+        val text = BackgroundTree.render(id, "Example", true, false, elements,
+            background = true, poorTree = false, overflow = 0, detailed = true, treeComplete = true)
+        return BackgroundRuntime.frame(ScreenSnapshot(id, text, "Example", "example.app"), elements.map {
+            BackgroundRuntime.Fact(it, clickable = it.role == "按钮", longClickable = false, focused = false)
+        }, complete = true, hidden = 0, portrait = true, keyboardUp = false)
+    }
+
+    @Test fun dispatchExpectationUsesTheActionCaptureWithoutAnotherReadOrWait() {
+        val expected = PlanCondition.Exists(PlanSelector.Literal(text = "marker"))
+        var publicResult: Map<String, Any?>? = null
+        for (alreadyThere in listOf(true, false)) {
+            val actual = frame("actual", nodes = if (alreadyThere)
+                listOf(button("next"), button("marker", 100)) else listOf(button("next")))
+            val host = Host(frame()).apply {
+                dispatchObservation = { actual }
+                nextFrames += frame("after", nodes = listOf(button("next"), button("marker", 100)))
+            }
+            val result = execute(host, tap(expect = expected))
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertEquals(alreadyThere, result.steps.single().expectMetAtDispatch)
+            assertEquals(expected, result.steps.single().satisfiedExpect)
+            assertEquals(1, host.observes)
+            assertEquals(1, host.actions.size)
+            assertEquals(1, host.awaits)
+            assertEquals(3L, result.steps.single().actMs)
+            assertEquals(5L, result.steps.single().waitMs)
+            publicResult?.let { assertEquals(it, result.toJson()) }
+            publicResult = result.toJson()
+        }
+    }
+
+    @Test fun incompleteOrMissingDispatchEvidenceIsUnknownButCapturedPresenceIsUsable() {
+        val expected = PlanCondition.Exists(PlanSelector.Literal(text = "marker"))
+        val old = frame(nodes = listOf(button("next"), button("marker", 100)))
+        val limited = frame().let { it.copy(formatted = FormattedScreen(it.formatted.text,
+            it.formatted.elements, it.formatted.textNodes, it.formatted.poorTree,
+            it.formatted.keys, hidden = 1)) }
+        val presentPartial = frame(complete = false, nodes = listOf(button("next"), button("marker", 100)))
+        for ((observed, fact) in listOf(null to null, frame(complete = false) to null,
+            limited to null, presentPartial to true)) {
+            val host = Host(old).apply { dispatchObservation = { observed } }
+            val result = execute(host, tap(expect = expected))
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertEquals(fact, result.steps.single().expectMetAtDispatch)
+            assertEquals(1, host.observes)
+            assertEquals(1, host.actions.size)
+            assertEquals(1, host.awaits)
+        }
+    }
+
+    @Test fun failedDispatchOrPostconditionDoesNotPublishAnEarlierPositiveCandidate() {
+        val expected = PlanCondition.Exists(PlanSelector.Literal(text = "marker"))
+        val actual = frame(nodes = listOf(button("next"), button("marker", 100)))
+        val refused = Host(actual).apply { dispatchFailure = RuntimeStop(PlanOutcome.DENIED) }
+        val missing = Host(frame())
+        val noReceipt = Host(actual).apply { dispatchFrameNullAt = 1 }
+        for ((host, outcome) in listOf(refused to PlanOutcome.DENIED,
+            missing to PlanOutcome.EXPECT_FAILED, noReceipt to PlanOutcome.EXPECT_FAILED)) {
+            host.dispatchObservation = { actual }
+            val result = execute(host, tap(expect = expected))
+            assertEquals(outcome, result.outcome)
+            assertNull(result.steps.single().expectMetAtDispatch)
+            assertNull(result.steps.single().satisfiedExpect)
+        }
+    }
+
+    @Test fun directGoneDispatchEvidenceRequiresProvenPresenceOrAbsence() {
+        val expected = PlanCondition.Gone(PlanSelector.Literal(text = "Draft", index = 0))
+        val present = frame(nodes = listOf(button("next"), button("Draft", 100)))
+        val absent = frame()
+        val hidden = absent.copy(formatted = FormattedScreen(absent.formatted.text,
+            absent.formatted.elements, absent.formatted.textNodes, absent.formatted.poorTree,
+            absent.formatted.keys, hidden = 1))
+        var publicResult: Map<String, Any?>? = null
+        for ((observed, fact) in listOf(absent to true, present to false, null to null,
+            absent.copy(complete = false) to null, hidden to null, present.copy(complete = false) to false)) {
+            var dispatchCaptures = 0
+            val host = Host(present).apply {
+                dispatchObservation = { dispatchCaptures++; observed }
+                nextFrames += frame("after")
+            }
+            val result = execute(host, tap(expect = expected))
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertEquals(fact, result.steps.single().expectMetAtDispatch)
+            assertEquals(expected, result.steps.single().satisfiedExpect)
+            assertEquals(1, dispatchCaptures)
+            assertEquals(1, host.observes)
+            assertEquals(1, host.actions.size)
+            assertEquals(1, host.awaits)
+            publicResult?.let { assertEquals(it, result.toJson()) }
+            publicResult = result.toJson()
+        }
+    }
+
+    @Test fun dispatchExpectationStaysUnknownForNonActionAndCompositeExpectations() {
+        val expected = PlanCondition.Exists(PlanSelector.Literal(text = "next"))
+        val gone = PlanCondition.Gone(PlanSelector.Literal(text = "absent"))
+        val current = frame()
+        for (step in listOf(PlanStep(PlanAction.Read, expected),
+            PlanStep(PlanAction.Wait(expected), expected),
+            PlanStep(PlanAction.Key(PhoneAction.GlobalKey.BACK), expected),
+            PlanStep(PlanAction.Open(OpenTarget.App("example.app")), expected),
+            PlanStep(PlanAction.Collect(PlanSelector.Literal(text = "next")), expected),
+            PlanStep(PlanAction.Type("value", PlanSelector.Literal(text = "next"), submit = true), expected),
+            tap(expect = PlanCondition.AnyOf(listOf(expected, PlanCondition.App("other.app")))),
+            PlanStep(PlanAction.Scroll(PhoneAction.Direction.DOWN), gone),
+            PlanStep(PlanAction.Type("value", PlanSelector.Literal(text = "next")), gone),
+            tap(expect = PlanCondition.AnyOf(listOf(gone, PlanCondition.App("other.app")))),
+            tap(expect = PlanCondition.AllOf(listOf(gone, expected))))) {
+            val host = Host(current).apply { dispatchObservation = { current } }
+            val result = execute(host, step)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertNull(result.steps.single().expectMetAtDispatch)
+        }
+    }
+
+    @Test fun allStepsSucceedAndReuseThePreviousPostActionCapture() {
+        val host = Host(frame())
+        val result = execute(host, tap(), tap())
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertNull(result.stoppedAt)
+        assertEquals(2, host.actions.size)
+        assertEquals(1, host.observes)
+        assertEquals(listOf(2L, 0L), result.steps.map { it.resolveMs })
+        assertEquals(listOf(3L, 3L), result.steps.map { it.actMs })
+        assertEquals(listOf(5L, 5L), result.steps.map { it.waitMs })
+    }
+
+    @Test fun nativeCountsIncludeResolutionAndDispatchButDoNotRecountAReusedFrame() {
+        val host = Host(frame()).apply {
+            observeTreeNodes = 7
+            observeWaitEvents = 2
+            dispatchTreeNodes = 11
+            waitEvents = 3
+        }
+        val result = execute(host, tap(), tap())
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(1, host.observes)
+        assertEquals(listOf(18L, 11L), result.steps.map { it.treeNodeVisits })
+        assertEquals(listOf(5L, 3L), result.steps.map { it.waitEventCount })
+    }
+
+    @Test fun unknownNativeCountsStayUnknownInsteadOfBecomingZeroOrPartialTotals() {
+        for ((observed, dispatched) in listOf(null to 11L, 7L to null, null to null)) {
+            val host = Host(frame()).apply {
+                observeTreeNodes = observed
+                dispatchTreeNodes = dispatched
+            }
+            val step = execute(host, tap()).steps.single()
+            assertNull(step.treeNodeVisits)
+            assertNull(step.waitEventCount)
+        }
+    }
+
+    @Test fun anUnknownEventCountInEitherPhaseKeepsTheStepTotalUnknown() {
+        for ((observed, dispatched) in listOf(null to 3L, 2L to null, null to null)) {
+            val host = Host(frame()).apply {
+                observeWaitEvents = observed
+                waitEvents = dispatched
+            }
+            assertNull(execute(host, tap()).steps.single().waitEventCount)
+        }
+    }
+
+    @Test fun readOnlyCountsTheObservationWithoutDispatchOrASecondWait() {
+        val host = Host(frame()).apply {
+            observeTreeNodes = 7
+            observeWaitEvents = 2
+        }
+        val result = execute(host, PlanStep(PlanAction.Read))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(7L, result.steps.single().treeNodeVisits)
+        assertEquals(2L, result.steps.single().waitEventCount)
+        assertEquals(0, host.awaits)
+    }
+
+    @Test fun packageAfterDescribesTheNewFrameAndDoesNotReuseAnOldOneWithoutAReceipt() {
+        val host = Host(frame()).apply {
+            nextFrames += frame("s2", pkg = "new.app")
+            dispatchFrameNullAt = 2
+        }
+        val result = execute(host, tap(), tap())
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf("new.app", null), result.steps.map { it.packageAfter })
+        assertEquals(host.current.snapshot.text, result.screen)
+    }
+
+    @Test fun onlyTheExplicitSatisfiedExpectationIsRetainedInternally() {
+        val expected = PlanCondition.Exists(PlanSelector.Literal(text = "next"))
+        val host = Host(frame())
+        val result = execute(host,
+            PlanStep(PlanAction.Wait(PlanCondition.App("example.app"))),
+            PlanStep(PlanAction.Wait(PlanCondition.App("example.app")), expected),
+            tap(),
+            tap(expect = PlanCondition.Exists(PlanSelector.Literal(text = "missing"))))
+        assertEquals(PlanOutcome.EXPECT_FAILED, result.outcome)
+        assertEquals(listOf(null, expected, null, null), result.steps.map { it.satisfiedExpect })
+        assertEquals(listOf("example.app", "example.app", "example.app", null),
+            result.steps.map { it.packageAfter })
+    }
+
+    @Test fun verifiedWaitRetainsItsBoundUntilSeparatelyFromTheExpectation() {
+        val old = frame(nodes = listOf(button("wanted"), button("other", 120)))
+        val host = Host(frame("s2", nodes = listOf(button("other"), button("wanted", 120)))).apply {
+            references[old.snapshot.id] = old
+        }
+        val until = PlanCondition.AnyOf(listOf(PlanCondition.Exists(PlanSelector.Id("s1", 1)),
+            PlanCondition.App("another.app")))
+        val expected = PlanCondition.Exists(PlanSelector.Id("s1", 2))
+        val result = execute(host, PlanStep(PlanAction.Wait(until), expected))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        val receipt = result.steps.single()
+        assertNotNull(receipt.satisfiedUntil)
+        val retained = receipt.satisfiedUntil as PlanCondition.AnyOf
+        val target = (retained.conditions.first() as PlanCondition.Exists).selector as PlanSelector.Literal
+        assertEquals("wanted", target.text)
+        assertEquals(PlanCondition.App("another.app"), retained.conditions.last())
+        val expectedTarget = (receipt.satisfiedExpect as PlanCondition.Exists).selector as PlanSelector.Literal
+        assertEquals("other", expectedTarget.text)
+        assertTrue((until.conditions.first() as PlanCondition.Exists).selector is PlanSelector.Id)
+        assertEquals(1, host.observes)
+        assertEquals(1, host.awaits)
+        assertTrue(host.actions.isEmpty())
+        assertEquals(0L, receipt.actMs)
+        assertEquals(5L, receipt.waitMs)
+    }
+
+    @Test fun aWaitWithAnyUnmetRequirementKeepsItsUntilReceiptUnknown() {
+        val missing = PlanCondition.Exists(PlanSelector.Literal(text = "missing"))
+        for ((until, expected) in listOf(PlanCondition.App("another.app") to null,
+            PlanCondition.App("example.app") to missing)) {
+            val host = Host(frame())
+            val result = execute(host, PlanStep(PlanAction.Wait(until), expected, timeoutMs = 8))
+            assertEquals(PlanOutcome.EXPECT_FAILED, result.outcome)
+            assertNull(result.steps.single().satisfiedUntil)
+            assertNull(result.steps.single().satisfiedExpect)
+            assertEquals(1, host.observes)
+            assertEquals(1, host.awaits)
+            assertTrue(host.actions.isEmpty())
+        }
+    }
+
+    @Test fun rejectedDispatchCannotPublishPostconditionsFromItsReturnedFrame() {
+        for (outcome in listOf(PlanOutcome.DENIED, PlanOutcome.SENSITIVE, PlanOutcome.STOPPED, PlanOutcome.TIMEOUT)) {
+            val host = Host(frame()).apply { dispatchFailure = RuntimeStop(outcome) }
+            val result = execute(host, tap(expect = PlanCondition.App("example.app")))
+            assertEquals(outcome, result.outcome)
+            assertNull(result.steps.single().packageAfter)
+            assertNull(result.steps.single().satisfiedExpect)
+        }
+    }
+
+    @Test fun skippedTargetsDoNotTurnTheResolvingFrameIntoPostconditions() {
+        val result = execute(Host(frame()), tap("absent", optional = true))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertTrue(result.steps.single().skipped)
+        assertNull(result.steps.single().packageAfter)
+        assertNull(result.steps.single().satisfiedExpect)
+    }
+
+    @Test fun ambiguousOrMissingReturnedFramesKeepPostconditionsUnknown() {
+        val ambiguous = Host(frame()).apply {
+            nextFrames += frame("s2", nodes = listOf(button("next"), button("next", 100)))
+        }
+        val missing = Host(frame()).apply { dispatchFrameNullAt = 1 }
+        for ((host, outcome) in listOf(ambiguous to PlanOutcome.AMBIGUOUS, missing to PlanOutcome.EXPECT_FAILED)) {
+            val result = execute(host, tap(expect = PlanCondition.TextEquals(PlanSelector.Literal(text = "next"), "next")))
+            assertEquals(outcome, result.outcome)
+            assertNull(result.steps.single().packageAfter)
+            assertNull(result.steps.single().satisfiedExpect)
+        }
+    }
+
+    @Test fun verifiedExpectationsRetainBoundLiteralsAndTheWholeSatisfiedAnyCondition() {
+        val host = Host(frame())
+        val expected = PlanCondition.AnyOf(listOf(PlanCondition.Exists(PlanSelector.Id("s1", 1)),
+            PlanCondition.App("another.app")))
+        val result = execute(host, tap(expect = expected))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        val retained = result.steps.single().satisfiedExpect as PlanCondition.AnyOf
+        assertTrue((retained.conditions.first() as PlanCondition.Exists).selector is PlanSelector.Literal)
+        assertEquals(PlanCondition.App("another.app"), retained.conditions.last())
+        assertEquals("example.app", result.steps.single().packageAfter)
+    }
+
+    @Test fun anUnmetSecondExpectationPreventsTheThirdDispatch() {
+        val host = Host(frame())
+        val result = execute(host, tap(), tap(expect = PlanCondition.Exists(PlanSelector.Literal(text = "done"))), tap())
+        assertEquals(PlanOutcome.EXPECT_FAILED, result.outcome)
+        assertEquals(2, result.stoppedAt)
+        assertEquals(2, host.actions.size)
+        assertEquals(2, result.steps.size)
+        assertEquals(WaitedFor.TIMEOUT, result.steps.last().waitedFor)
+        assertEquals(host.current.snapshot.text, result.screen)
+    }
+
+    @Test fun ambiguityNeverPicksAnIndexAndOptionalDoesNotSuppressIt() {
+        val host = Host(frame(nodes = listOf(button("next"), button("next", 100))))
+        val result = execute(host, tap(optional = true), tap())
+        assertEquals(PlanOutcome.AMBIGUOUS, result.outcome)
+        assertEquals(1, result.stoppedAt)
+        assertEquals(2, result.candidates.size)
+        assertTrue(host.actions.isEmpty())
+        assertFalse(result.steps.single().skipped)
+    }
+
+    @Test fun onlyAnAbsentOptionalTargetIsSkipped() {
+        val host = Host(frame())
+        val result = execute(host, tap("dismiss", PlanCondition.Exists(PlanSelector.Literal(text = "also absent")), true), tap())
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(true, false), result.steps.map { it.skipped })
+        assertEquals(WaitedFor.NONE, result.steps.first().waitedFor)
+        assertEquals(1, host.actions.size)
+    }
+
+    @Test fun anAbsentRequiredTargetStopsWithoutDispatch() {
+        val host = Host(frame())
+        val result = execute(host, tap("absent"), tap())
+        assertEquals(PlanOutcome.NOT_FOUND, result.outcome)
+        assertTrue(host.actions.isEmpty())
+        assertEquals(1, result.steps.size)
+    }
+
+    @Test fun aStopBetweenStepsLeavesTheNextStepUnstarted() {
+        val host = Host(frame()).apply { haltAtCheck = 4 }
+        val result = execute(host, tap(), tap())
+        assertEquals(PlanOutcome.STOPPED, result.outcome)
+        assertEquals(2, result.stoppedAt)
+        assertEquals(1, host.actions.size)
+        assertEquals(1, result.steps.size)
+    }
+
+    @Test fun aDeniedConfirmationStopsAndIsNeverRetried() {
+        val host = Host(frame(nodes = listOf(button("send")))).apply {
+            dispatchFailure = RuntimeStop(PlanOutcome.DENIED, "declined")
+        }
+        val result = execute(host, tap("send", optional = true), tap())
+        assertEquals(PlanOutcome.DENIED, result.outcome)
+        assertEquals("declined", result.message)
+        assertEquals(1, host.actions.size)
+        assertEquals(WaitedFor.NONE, result.steps.single().waitedFor)
+    }
+
+    @Test fun aSensitivePageIsReturnedWithoutContinuing() {
+        val host = Host(frame()).apply { dispatchFailure = RuntimeStop(PlanOutcome.SENSITIVE, "handoff") }
+        val result = execute(host, tap(), tap())
+        assertEquals(PlanOutcome.SENSITIVE, result.outcome)
+        assertEquals(host.current.snapshot.text, result.screen)
+        assertEquals(1, host.actions.size)
+    }
+
+    @Test fun thePlanBudgetCannotBeExtendedByPerStepTimeouts() {
+        val host = Host(frame())
+        val result = execute(host, tap().copy(timeoutMs = 60_000), tap(), budget = 10)
+        assertEquals(PlanOutcome.TIMEOUT, result.outcome)
+        assertEquals(1, host.actions.size)
+        assertEquals(10L, host.now)
+    }
+
+    @Test fun anUnavailableReadHasAnExplicitOutcome() {
+        val host = Host(frame()).apply { observeFailure = RuntimeStop(PlanOutcome.STOPPED, "disconnected") }
+        val result = execute(host, PlanStep(PlanAction.Read), tap())
+        assertEquals(PlanOutcome.STOPPED, result.outcome)
+        assertEquals("disconnected", result.message)
+        assertNull(result.screen)
+        assertTrue(host.actions.isEmpty())
+        assertEquals(1, result.steps.size)
+    }
+
+    @Test fun invalidNumberedGoneIsNotTreatedAsAnAbsentElement() {
+        val host = Host(frame())
+        val result = execute(host, PlanStep(PlanAction.Wait(PlanCondition.Gone(PlanSelector.Id("s99", 1)))))
+        assertEquals(PlanOutcome.NOT_FOUND, result.outcome)
+        assertTrue(host.actions.isEmpty())
+        assertEquals(WaitedFor.NONE, result.steps.single().waitedFor)
+        assertEquals(host.current.snapshot.text, result.screen)
+    }
+
+    @Test fun numberedTargetsAndConditionsBindBeforeTheFirstDispatch() {
+        val original = frame(nodes = listOf(button("first"), button("second", 100)))
+        val first = original.formatted.elements.single { it.label == "first" }
+        val second = original.formatted.elements.single { it.label == "second" }
+        val host = Host(original).apply {
+            nextFrames += frame("s2", nodes = listOf(button("second", 200)))
+        }
+        val result = execute(host,
+            PlanStep(PlanAction.Tap(PlanSelector.Id("s1", first.id))),
+            PlanStep(PlanAction.Tap(PlanSelector.Id("s1", second.id)), PlanCondition.Exists(PlanSelector.Id("s1", second.id))))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertTrue(host.referenceActionCounts.all { it == 0 })
+        assertEquals(listOf("first", "second"), result.steps.map { it.resolved?.text })
+        assertTrue(host.actions.all { (it as PlanAction.Tap).on is PlanSelector.Literal })
+    }
+
+    @Test fun interruptedCallsPreserveCompletedStepsAndTheLastSafeFrame() {
+        for (phase in listOf("dispatch", "observe", "await")) {
+            val host = Host(frame()).apply {
+                when (phase) {
+                    "dispatch" -> interruptDispatchAt = 2
+                    "observe" -> interruptObserveAt = 2
+                    else -> interruptAwaitAt = 2
+                }
+            }
+            val second = when (phase) {
+                "observe" -> PlanStep(PlanAction.Read)
+                "await" -> PlanStep(PlanAction.Wait(PlanCondition.App("example.app")))
+                else -> tap()
+            }
+            try {
+                val result = execute(host, tap(), second, tap())
+                assertEquals(PlanOutcome.STOPPED, result.outcome)
+                assertEquals(2, result.stoppedAt)
+                assertEquals(if (phase == "observe") 1 else 2, result.steps.size)
+                assertTrue(result.steps.first().completed)
+                if (phase != "observe") {
+                    assertFalse(result.steps.last().completed)
+                    assertNull(result.steps.last().actMs)
+                    assertNull(result.steps.last().waitMs)
+                    assertEquals(false, result.steps.last().toJson()["completed"])
+                }
+                assertEquals(host.current.snapshot.text, result.screen)
+                assertTrue(Thread.currentThread().isInterrupted)
+                assertEquals(if (phase == "dispatch") 2 else 1, host.actions.size)
+            } finally {
+                Thread.interrupted()
+            }
+        }
+    }
+
+    @Test fun anInterruptedExpiredBudgetReportsTimeoutWithoutRetry() {
+        val host = Host(frame()).apply { interruptDispatchAt = 2; interruptDelay = 100 }
+        try {
+            val result = execute(host, tap(), tap(), tap(), budget = 50)
+            assertEquals(PlanOutcome.TIMEOUT, result.outcome)
+            assertEquals(2, result.stoppedAt)
+            assertEquals(2, result.steps.size)
+            assertFalse(result.steps.last().completed)
+            assertEquals(2, host.actions.size)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test fun interruptionWhileBindingDoesNotDispatchAnything() {
+        val host = Host(frame()).apply { interruptReference = true }
+        try {
+            val result = execute(host, PlanStep(PlanAction.Tap(PlanSelector.Id("s1", 1))))
+            assertEquals(PlanOutcome.STOPPED, result.outcome)
+            assertEquals(1, result.stoppedAt)
+            assertTrue(result.steps.isEmpty())
+            assertTrue(host.actions.isEmpty())
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test fun aFailedReadRetainsThePreviousSafeObservation() {
+        val host = Host(frame())
+        // The first action needs no pre-read; its returned screen is already safe.
+        host.observeFailure = RuntimeStop(PlanOutcome.STOPPED, "disconnected")
+        val result = execute(host, PlanStep(PlanAction.Key(PhoneAction.GlobalKey.BACK)), PlanStep(PlanAction.Read))
+        assertEquals(PlanOutcome.STOPPED, result.outcome)
+        assertEquals(2, result.steps.size)
+        assertEquals(host.current.snapshot.text, result.screen)
+        assertEquals(1, host.actions.size)
+    }
+
+    @Test fun platformFailuresKeepPriorStepsAndLegacyExceptionsKeepTheirOriginalPath() {
+        val host = Host(frame()).apply { platformFailureAt = 2 }
+        val result = execute(host, tap(), tap(), tap())
+        assertEquals(PlanOutcome.STOPPED, result.outcome)
+        assertEquals(2, result.stoppedAt)
+        assertEquals(2, result.steps.size)
+        assertFalse(result.steps.last().completed)
+        assertNull(result.steps.last().actMs)
+        assertNull(result.steps.last().waitMs)
+        assertEquals(2, host.actions.size)
+        assertEquals("手机操作出错：IllegalStateException：disconnected", result.message)
+        assertEquals(host.current.snapshot.text, result.screen)
+        val legacy = Host(frame()).apply { platformFailureAt = 1 }
+        assertThrows(IllegalStateException::class.java) { execute(legacy, tap(), legacy = true) }
+        val interrupted = Host(frame()).apply { interruptDispatchAt = 1 }
+        assertThrows(InterruptedException::class.java) { execute(interrupted, tap(), legacy = true) }
+    }
+
+    @Test fun progressContainsTheInFlightStepAndEarlierCopiesDoNotChange() {
+        val host = Host(frame()).apply { interruptDispatchAt = 2 }
+        val checkpoints = mutableListOf<RuntimeProgress>()
+        try {
+            val result = PhoneInterpreter(host, checkpoints::add).run(PhonePlan(listOf(tap(), tap(), tap())), { 100L - host.now })
+            assertEquals(PlanOutcome.STOPPED, result.outcome)
+            val firstDone = checkpoints.first { it.steps.size == 1 && it.steps.single().completed }
+            val secondStarted = checkpoints.first { it.currentStep == 2 && it.steps.size == 2 }
+            assertEquals(1, firstDone.steps.size)
+            assertTrue(firstDone.steps.single().completed)
+            assertFalse(secondStarted.steps.last().completed)
+            assertNull(secondStarted.steps.last().actMs)
+            assertNull(secondStarted.steps.last().waitMs)
+            assertEquals(2, checkpoints.last().currentStep)
+            assertEquals(result.steps, checkpoints.last().steps)
+            assertFalse(result.steps.first().toJson().containsKey("completed"))
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test fun anInterruptedPostDispatchCheckDoesNotDuplicateTheCompletedStep() {
+        val host = Host(frame()).apply { interruptCheckAt = 3 }
+        try {
+            val result = execute(host, tap(), tap())
+            assertEquals(PlanOutcome.STOPPED, result.outcome)
+            assertEquals(1, result.steps.size)
+            assertTrue(result.steps.single().completed)
+            assertEquals(3L, result.steps.single().actMs)
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test fun aDoneReplyWithoutANewFrameKeepsTheLastScreenButForcesAFreshTargetRead() {
+        val original = frame()
+        val host = Host(original).apply {
+            dispatchFrameNullAt = 1
+            nextFrames += frame("s2", nodes = listOf(button("different")))
+        }
+        val result = execute(host, tap(), tap())
+        assertEquals(PlanOutcome.NOT_FOUND, result.outcome)
+        assertEquals(2, host.observes)
+        assertEquals(1, host.actions.size)
+        assertEquals(host.current.snapshot.text, result.screen)
+        val only = Host(original).apply { dispatchFrameNullAt = 1 }
+        assertEquals(original.snapshot.text, execute(only, tap()).screen)
+    }
+
+    @Test fun aDoneReplyWithoutANewFrameCannotValidateExpectAgainstTheOldScreen() {
+        val host = Host(frame()).apply { dispatchFrameNullAt = 1 }
+        val result = execute(host, tap(expect = PlanCondition.Exists(PlanSelector.Literal(text = "next"))), tap())
+        assertEquals(PlanOutcome.EXPECT_FAILED, result.outcome)
+        assertEquals(1, host.actions.size)
+        assertEquals(host.current.snapshot.text, result.screen)
+    }
+
+    @Test fun bindingAnIdScopeDoesNotRequireItsFutureTargetToExistYet() {
+        fun list(text: String) = UiNode(scrollable = true, className = "android.widget.ListView",
+            bounds = Box(0, 100, 400, 700), children = listOf(button(text, 200)))
+        val original = frame(nodes = listOf(button("next"), list("old")))
+        val listId = original.formatted.elements.single { it.kind == io.github.ccch1mneyyy.dsh_app.phone.a11y.ElementKind.LIST }.id
+        val host = Host(original).apply { nextFrames += frame("s2", nodes = listOf(button("next"), list("future"))) }
+        val result = execute(host, tap(), PlanStep(PlanAction.Tap(
+            PlanSelector.Literal(text = "future", within = PlanSelector.Id("s1", listId)))))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(2, host.actions.size)
+        assertTrue(host.referenceActionCounts.all { it == 0 })
+        assertTrue(result.steps.last().resolved?.within is PlanSelector.Literal)
+    }
+
+    @Test fun waitRequiresBothUntilAndExpect() {
+        val host = Host(frame())
+        val result = execute(host, PlanStep(PlanAction.Wait(PlanCondition.App("example.app")),
+            PlanCondition.Exists(PlanSelector.Literal(text = "missing")), timeoutMs = 8))
+        assertEquals(PlanOutcome.EXPECT_FAILED, result.outcome)
+        assertEquals(8L, result.steps.single().waitMs)
+        assertEquals(0L, result.steps.single().actMs)
+        assertTrue(host.actions.isEmpty())
+    }
+
+    @Test fun readDoesNotDispatchAnActionOrWaitWithoutAnExpectation() {
+        val host = Host(frame())
+        val result = execute(host, PlanStep(PlanAction.Read))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(host.current.snapshot.text, result.screen)
+        assertTrue(host.actions.isEmpty())
+        assertEquals(WaitedFor.NONE, result.steps.single().waitedFor)
+    }
+
+    @Test fun collectionOutputSurvivesFollowingSteps() {
+        val list = UiNode(scrollable = true, className = "android.widget.ListView", bounds = bounds,
+            children = listOf(button("item")))
+        val host = Host(frame(nodes = listOf(list))).apply { collection = "item one\nitem two" }
+        val result = execute(host, PlanStep(PlanAction.Collect(PlanSelector.Literal(role = "list"), 3)),
+            PlanStep(PlanAction.Key(PhoneAction.GlobalKey.BACK)))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals("item one\nitem two", result.steps.first().output)
+        assertNull(result.steps.last().output)
+        assertTrue(result.steps.all { it.satisfiedUntil == null })
+    }
+
+    @Test fun inputRecordsContainTheParameterNameInsteadOfInputText() {
+        val input = UiNode(editable = true, hint = "Search", focused = true, text = "old",
+            bounds = Box(20, 20, 380, 80))
+        val host = Host(frame(nodes = listOf(input)))
+        val text = "private draft for this request"
+        val result = execute(host, PlanStep(PlanAction.Type(text, PlanSelector.Literal(role = "input"))))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals("text_1", result.steps.single().textParameter)
+        assertFalse(result.steps.single().toJson().toString().contains(text))
+    }
+
+    @Test fun focusedInputResolvesToTheSameTypedActionAsAnExplicitTarget() {
+        val input = UiNode(editable = true, hint = "Search", focused = true, text = "old",
+            bounds = Box(20, 20, 380, 80))
+        val host = Host(frame(nodes = listOf(input)))
+        val result = execute(host, PlanStep(PlanAction.Type("new")))
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals("Search", result.steps.single().resolved?.text)
+        assertNotNull(host.targets.single())
+        assertEquals(result.steps.single().resolved, (host.actions.single() as PlanAction.Type).on)
+    }
+
+    @Test fun aFocusedInputWithAnUnrecordableParentDoesNotBecomeATargetlessScript() {
+        val current = focusedBackgroundInputs("b1", aliasParents = true, focusedInput = 2)
+        assertEquals(current.formatted.element(1)!!.label, current.formatted.element(3)!!.label)
+        assertNotEquals(current.formatted.element(1)!!.fullText, current.formatted.element(3)!!.fullText)
+        val inputs = current.formatted.elements.filter { it.editable }
+        assertEquals(listOf("Query", "Query"), inputs.map { it.label })
+        assertEquals(listOf("Query", "Query"), inputs.map { it.fullText })
+        assertEquals(listOf(1, 3), inputs.map { it.listId })
+        val host = Host(current)
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Type("typed value"))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(2), host.targets)
+        assertEquals(1, host.actions.size)
+        assertEquals(1, host.observes)
+        assertNotNull((host.actions.single() as PlanAction.Type).on)
+        assertNull(result.steps.single().resolved)
+        // Evaluate both real compiler entries before asserting either result.
+        val (prepared, direct) = compileTypedRun(plan, result)
+        val diagnostic = "prepared=" + prepared.script?.steps + ", rejection=" + prepared.rejection +
+            ", direct=" + (direct as? PhoneSkillScriptCompiler.Result.Ready)?.script?.steps
+        assertEquals(diagnostic, listOf(PhoneSkillScriptCompiler.Reason.MISSING_RESOLUTION,
+            PhoneSkillScriptCompiler.Reason.MISSING_RESOLUTION), listOf(prepared.rejection,
+            (direct as? PhoneSkillScriptCompiler.Result.Rejected)?.reason))
+        assertNull(prepared.script)
+    }
+
+    @Test fun aRecordableFocusedInputKeepsItsTargetWhenFocusMoves() {
+        val host = Host(focusedBackgroundInputs("b1", aliasParents = false, focusedInput = 2))
+        val plan = PhonePlan(listOf(PlanStep(PlanAction.Type("typed value"))), PhoneScreen.BACKGROUND)
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now })
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(2), host.targets)
+        assertNotNull(result.steps.single().resolved)
+        val (prepared, direct) = compileTypedRun(plan, result)
+        assertNull(prepared.rejection)
+        assertTrue(direct.toString(), direct is PhoneSkillScriptCompiler.Result.Ready)
+        val scripts = listOf(checkNotNull(prepared.script), (direct as PhoneSkillScriptCompiler.Result.Ready).script)
+        for (script in scripts) {
+            val replayPlan = script.bind(script.parameters.associate { it.name to "replacement" })
+            assertNotNull((replayPlan.steps.single().action as PlanAction.Type).on)
+            val replayHost = Host(focusedBackgroundInputs("b2", aliasParents = false, focusedInput = 4))
+            val replay = PhoneInterpreter(replayHost).run(replayPlan, { 1_000L - replayHost.now })
+            assertEquals(PlanOutcome.DONE, replay.outcome)
+            assertEquals(listOf(2), replayHost.targets)
+            assertEquals("replacement", (replayHost.actions.single() as PlanAction.Type).text)
+        }
+    }
+
+    @Test fun legacyTargetlessInputKeepsTheExistingCompilerContract() {
+        val host = Host(frame(nodes = listOf(UiNode(editable = true, hint = "Query", focused = true,
+            bounds = Box(20, 20, 380, 80)))))
+        val action = PlanAction.Type("typed value")
+        val plan = PhonePlan(listOf(PlanStep(action)))
+        val result = PhoneInterpreter(host).run(plan, { 1_000L - host.now }, legacy = true)
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(action), host.actions)
+        assertEquals(listOf<Int?>(null), host.targets)
+        assertEquals(0, host.observes)
+        assertNull(result.steps.single().resolved)
+        val (prepared, direct) = compileTypedRun(plan, result)
+        assertNull(prepared.rejection)
+        assertTrue(direct.toString(), direct is PhoneSkillScriptCompiler.Result.Ready)
+        for (script in listOf(checkNotNull(prepared.script), (direct as PhoneSkillScriptCompiler.Result.Ready).script)) {
+            assertFalse(script.steps.single().containsKey("on"))
+            val replay = script.bind(script.parameters.associate { it.name to "replacement" })
+            val typed = replay.steps.single().action as PlanAction.Type
+            assertNull(typed.on)
+            assertEquals("replacement", typed.text)
+        }
+    }
+
+    private fun focusedBackgroundInputs(id: String, aliasParents: Boolean, focusedInput: Int): RuntimeFrame {
+        val raw = "x".repeat(47) + "1234567890123"
+        val wire = BackgroundTree.label(raw, "", filled = false, password = false, secret = false)
+        val parents = if (aliasParents) listOf(BackgroundTree.cap(wire), raw) else listOf("Left", "Right")
+        val inputId = "example.app:id/query"
+        val inputName = checkNotNull(BackgroundTree.inputLabel("Query", null, null, false, inputId))
+        val elements = parents.flatMapIndexed { index, parent ->
+            val parentId = index * 2 + 1
+            val top = 80 + index * 240
+            val region = if (index == 0) Region.TOP else Region.MIDDLE
+            listOf(Element(parentId, "列表", BackgroundTree.label(parent, "", filled = false,
+                password = false, secret = false), region, states = listOf("可滚动"), isScrollable = true,
+                viewId = "example.app:id/group", bounds = ElementBounds(0, top, 400, top + 200), packageName = "example.app"),
+                Element(parentId + 1, "输入框", BackgroundTree.label(inputName, inputName, filled = false,
+                    password = false, secret = false), region, indent = 1,
+                    states = if (parentId + 1 == focusedInput) listOf("已聚焦") else emptyList(),
+                    isEditable = true, viewId = inputId, inputLabel = inputName,
+                    bounds = ElementBounds(20, top + 20, 380, top + 70), packageName = "example.app"))
+        }
+        val text = BackgroundTree.render(id, "Example", true, false, elements,
+            background = true, poorTree = false, overflow = 0, detailed = true, treeComplete = true)
+        return BackgroundRuntime.frame(ScreenSnapshot(id, text, "Example", "example.app"), elements.map {
+            BackgroundRuntime.Fact(it, clickable = it.isEditable, longClickable = false, focused = it.id == focusedInput)
+        }, complete = true, hidden = 0, portrait = true, keyboardUp = false)
+    }
+
+    private fun compileTypedRun(plan: PhonePlan, result: PhonePlanResult):
+        Pair<PhoneSkillScriptCompiler.RunRecord, PhoneSkillScriptCompiler.Result> {
+        val prepared = PhoneSkillScriptCompiler.prepareRun(plan, result).record
+        val actual = result.steps.single()
+        val trace = PhoneTaskTrace.Snapshot(PhoneTaskTrace.OwnerKey(1, 1), listOf(
+            PhoneTaskTrace.Step(PhoneTaskTrace.Action.TYPE, plan.screen, PhoneTaskTrace.Role.INPUT, null,
+                PhoneTaskTrace.Receipt.RETURNED_OK, postObservationAvailable = actual.packageAfter != null)),
+            ended = true, eligible = true, gap = null)
+        val observations = mapOf(1 to PhoneSkillScriptCompiler.Observation(actual.packageAfter,
+            actual.satisfiedExpect, inputLabel = actual.inputLabel))
+        val direct = PhoneSkillScriptCompiler.compile(trace,
+            listOf(PhoneSkillScriptCompiler.Run(plan, result, observations)))
+        return prepared to direct
+    }
+
+    @Test fun missingFocusIsOnlySkippedForAnOptionalType() {
+        for (optional in listOf(false, true)) {
+            val host = Host(frame())
+            val result = execute(host, PlanStep(PlanAction.Type("new"), optional = optional), tap())
+            assertEquals(if (optional) PlanOutcome.DONE else PlanOutcome.NOT_FOUND, result.outcome)
+            assertEquals(optional, result.steps.first().skipped)
+            assertEquals(if (optional) 1 else 0, host.actions.size)
+            assertTrue(host.actions.none { it is PlanAction.Type })
+        }
+    }
+
+    @Test fun multipleFocusedInputsAreAmbiguousEvenForAnOptionalType() {
+        val inputs = listOf(20, 120).map { y -> UiNode(editable = true, hint = "Input $y", focused = true,
+            text = "old", bounds = Box(20, y, 380, y + 50)) }
+        val host = Host(frame(nodes = inputs))
+        val result = execute(host, PlanStep(PlanAction.Type("new"), optional = true))
+        assertEquals(PlanOutcome.AMBIGUOUS, result.outcome)
+        assertEquals(2, result.candidates.size)
+        assertTrue(host.actions.isEmpty())
+    }
+
+    @Test fun legacySingleStepDelegatesItsOriginalTargetWithoutExtraReads() {
+        val host = Host(frame())
+        val action = PlanAction.Tap(PlanSelector.Id("s99", 77))
+        val result = execute(host, PlanStep(action), legacy = true)
+        assertEquals(PlanOutcome.DONE, result.outcome)
+        assertEquals(listOf(action), host.actions)
+        assertEquals(0, host.observes)
+        assertTrue(host.referenceActionCounts.isEmpty())
+    }
+
+    @Test fun conditionsUseSetExistenceAndUniqueTextValues() {
+        val duplicate = frame(nodes = listOf(button("same"), button("same", 100)))
+        val selector = PlanSelector.Literal(text = "same")
+        assertEquals(ConditionCheck.Met, RuntimeConditions.check(PlanCondition.Exists(selector), duplicate, null))
+        assertEquals(ConditionCheck.Pending, RuntimeConditions.check(PlanCondition.Gone(selector), duplicate, null))
+        assertTrue(RuntimeConditions.check(PlanCondition.TextEquals(selector, "same"), duplicate, null) is ConditionCheck.Ambiguous)
+        val input = frame(nodes = listOf(UiNode(editable = true, hint = "Search", text = "value",
+            bounds = Box(20, 20, 380, 80))))
+        assertEquals(ConditionCheck.Met, RuntimeConditions.check(PlanCondition.TextEquals(PlanSelector.Literal(role = "input"), "value"), input, null))
+        assertEquals(ConditionCheck.Pending, RuntimeConditions.check(PlanCondition.TextEquals(PlanSelector.Literal(role = "input"), "Search"), input, null))
+    }
+
+    @Test fun goneNeedsACompleteObservationAndChangedIgnoresScreenNumbers() {
+        val before = frame()
+        val same = frame("s2")
+        val missing = PlanCondition.Gone(PlanSelector.Literal(text = "absent"))
+        assertEquals(ConditionCheck.Met, RuntimeConditions.check(missing, same, before))
+        assertEquals(ConditionCheck.Pending, RuntimeConditions.check(missing, same.copy(complete = false), before))
+        assertEquals(ConditionCheck.Pending, RuntimeConditions.check(PlanCondition.Changed, same, before))
+        assertEquals(ConditionCheck.Met, RuntimeConditions.check(PlanCondition.Changed, frame("s3", nodes = listOf(button("changed"))), before))
+        assertEquals(ConditionCheck.Pending, RuntimeConditions.check(PlanCondition.Changed, before, null))
+    }
+
+    @Test fun ambiguousContainersDoNotEstablishExistenceOrAbsence() {
+        fun row(y: Int) = UiNode(text = "same row", clickable = true, bounds = Box(0, y, 400, y + 100),
+            children = listOf(button("next", y + 20)))
+        val list = UiNode(scrollable = true, className = "android.widget.ListView", bounds = bounds,
+            children = listOf(row(100), row(300)))
+        val current = frame(nodes = listOf(list))
+        val selector = PlanSelector.Literal(text = "next", within = PlanSelector.Literal(text = "same row"))
+        assertTrue(RuntimeConditions.check(PlanCondition.Exists(selector), current, null) is ConditionCheck.Ambiguous)
+        assertTrue(RuntimeConditions.check(PlanCondition.Gone(selector), current, null) is ConditionCheck.Ambiguous)
+    }
+
+    @Test fun secretOrUnknownInputValuesDoNotEqualAnEmptyString() {
+        for (input in listOf(
+            UiNode(editable = true, hint = "Search", password = true, text = "secret", bounds = bounds),
+            UiNode(editable = true, hint = "Search", text = null, showingHint = false, bounds = bounds),
+        )) {
+            val current = frame(nodes = listOf(input))
+            assertEquals(ConditionCheck.Pending, RuntimeConditions.check(
+                PlanCondition.TextEquals(PlanSelector.Literal(role = "input"), ""), current, null))
+        }
+    }
+
+    @Test fun anyAndAllKeepTheirLiteralLogicalMeaning() {
+        val current = frame()
+        val exists = PlanCondition.Exists(PlanSelector.Literal(text = "next"))
+        val missing = PlanCondition.Exists(PlanSelector.Literal(text = "missing"))
+        assertEquals(ConditionCheck.Met, RuntimeConditions.check(PlanCondition.AnyOf(listOf(exists, missing)), current, null))
+        assertEquals(ConditionCheck.Pending, RuntimeConditions.check(PlanCondition.AllOf(listOf(exists, missing)), current, null))
+        assertEquals(ConditionCheck.Met, RuntimeConditions.check(PlanCondition.AllOf(listOf(exists, PlanCondition.App("example.app"))), current, null))
+    }
+}

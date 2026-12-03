@@ -30,6 +30,7 @@ import 'companion_agent_task_tools.dart';
 import 'companion_agent_task_ui.dart';
 import 'companion_agent_tools.dart';
 import 'companion_context.dart';
+import 'companion_elapsed_clock.dart';
 import 'companion_session_tools.dart';
 import 'companion_host_memory_transport.dart';
 import 'companion_light.dart';
@@ -48,6 +49,7 @@ import 'companion_public_lookup.dart';
 import 'companion_recall_prefs.dart';
 import 'companion_reminder.dart';
 import 'companion_reply.dart';
+import 'companion_screen_pace.dart';
 import 'companion_resident_signals.dart';
 import 'companion_signals.dart';
 import 'companion_state.dart';
@@ -138,16 +140,29 @@ class CompanionAgent extends ChangeNotifier {
     if (visit.residentUi != null) throw const DshClosedException('Companion resident already retained');
     visit.residentUi = ui;
     visit.residentMapHandoff = mapHandoff;
-    if (visit.window == null) visit.updateCharacter(character, moves, sourceKey);
+    visit.residentIdentity = (character: character, moves: moves, sourceKey: sourceKey);
+    // A preparing window may leave before publishing its character identity.
+    if (visit.window == null || visit.characterSourceKey == null) visit.updateCharacter(character, moves, sourceKey);
     return CompanionAgentResident._(visit, ui);
   }
 
   DateTime? get lastUserInteractionAt => _visit?.lastUserInteractionAt;
-  int? get lastUserInteractionAtMs => lastUserInteractionAt?.millisecondsSinceEpoch;
+  int? get lastUserInteractionElapsedMs => _visit?.lastUserInteractionElapsedMs;
+  /// Time for the screen's pace, untouched by the person changing the clock.
+  /// A phone without a readable elapsed clock uses the wall clock, so her
+  /// screen lines never stop for good.
+  int get screenElapsedMs {
+    final elapsed = _screenClock.readMilliseconds();
+    return elapsed >= 0 ? elapsed : DateTime.now().millisecondsSinceEpoch;
+  }
+
   void Function(String)? onScreenUserText;
   void Function(String requestId, int atMs, double? estimatedCny)? onScreenCost;
   void Function()? onScreenRouteChanged;
+  void Function()? onScreenCancelled;
 
+  // The resident Observer can outlive a Visit; keep one elapsed origin here.
+  final _screenClock = CompanionElapsedClock();
   final http.Client Function() _client;
   final String Function() _apiKey;
   final void Function(CompanionUsage)? _onUsage;
@@ -557,6 +572,9 @@ class CompanionAgent extends ChangeNotifier {
       sessionId: run.source['session_id'] as String,
       characterId: run.source['character_id'] as String?,
       limit: CompanionLightHistory.window + run.savedRows,
+      // The same eight-line allowance as her recent screen speech. These
+      // asides must not evict an unanswered instruction or its conversation.
+      screenLimit: 8,
     );
     final oldLines = [
       for (final row in history)
@@ -564,7 +582,12 @@ class CompanionAgent extends ChangeNotifier {
           row['role'] == 'user' ? CompanionLine.user(row['text'] as String) : CompanionLine.her(row['text'] as String),
     ];
     List<Map<String, Object?>> messagesFrom(int skip) {
-      final lines = companionLightContext([...oldLines.skip(skip), CompanionLine.user(run.source['text'] as String)]);
+      final lines = companionLightContext(
+        [...oldLines.skip(skip), CompanionLine.user(run.source['text'] as String)],
+        // SQLite already bounded both histories. A shared 24-line cut here
+        // would let the screen lines displace the conversation again.
+        window: oldLines.length + 1,
+      );
       final messages = companionRequestMessages(
         [for (final line in lines) (role: line.role, text: line.text)],
         context: run.context,
@@ -774,6 +797,7 @@ class CompanionAgent extends ChangeNotifier {
   /// the original owner; neither a new turn nor a new window inherits it.
   void cancelScreenObservation() {
     _asideGeneration++;
+    onScreenCancelled?.call();
     _asideAbort?.abort();
     final aside = _asideRequest;
     if (aside != null) {

@@ -20,7 +20,9 @@ import 'companion_maps.dart';
 import 'companion_moves.dart';
 import 'companion_reply.dart';
 import 'companion_residency.dart';
+import 'companion_screen_observer.dart';
 import 'companion_state.dart' show companionNameProvider;
+import '../state/companion_agent_state.dart' show companionScreenObserverProvider;
 import 'companion_voice.dart';
 import 'companion_voice_source.dart' show CompanionVoiceSource;
 
@@ -31,8 +33,8 @@ final companionAlwaysOnOwnerProvider = Provider<CompanionAlwaysOnOwner>((ref) {
   final channel = ref.read(companionResidencyProvider.notifier);
   final owner = CompanionAlwaysOnOwner(ref, agent, channel);
   ref.listen(companionResidencyProvider, (_, value) => owner.synchronize(value));
-  ref.listen(companionEffectiveVoiceProvider, (_, value) {
-    if (value?.on != true) owner._hush();
+  ref.listen(companionEffectiveVoiceProvider, (previous, value) {
+    if (value?.on != true || previous?.source != value?.source) owner._hush();
   });
   ref.listen(petOverlayProvider, (previous, value) {
     // Her phone work hides her floating self; what she says meanwhile goes on.
@@ -56,6 +58,10 @@ class CompanionAlwaysOnOwner {
     _voiceEvents = _speaker.events.listen(_voiceEvent);
   }
   final Ref ref;
+  /// The screen observer is the App-level single instance (the notice host
+  /// owns its lifecycle); this getter keeps the upstream tests' owner.screen.
+  CompanionScreenObserver get screen => ref.read(companionScreenObserverProvider);
+
   final CompanionAgent agent;
   final CompanionResidency channel;
   final PetOverlayChannel overlay;
@@ -89,6 +95,7 @@ class CompanionAlwaysOnOwner {
   final _voices = <String, ({String bubble, int chars, int utterance, bool ambient})>{};
   int _voiceGeneration = 0;
   int _voiceSerial = 0;
+  String? _latestAmbientBubble;
   int _textAfterControl = 0;
 
   bool get active => !_closed && _status.enabled && _status.running && _resident?.active == true;
@@ -445,7 +452,13 @@ class CompanionAlwaysOnOwner {
     // Notice-derived words stay on the already-authorized text surface. A
     // voice model warm-up cannot retain authority across a later lock.
     if (!shown || noticeEpoch != null || !speak || !ref.read(petOverlayProvider).showing) return shown;
-    await _speak(id, text, generation, ambient: ambient);
+    final speech = _speak(id, text, generation, ambient: ambient);
+    if (ambient) {
+      // The screen line is already shown, even while her voice warms up.
+      unawaited(speech.catchError((Object _) {}));
+    } else {
+      await speech;
+    }
     return shown;
   }
 
@@ -457,8 +470,9 @@ class CompanionAlwaysOnOwner {
   Future<void> _speak(String bubble, String words, int generation, {bool keepUp = false, bool ambient = false}) async {
     final settings = ref.read(companionEffectiveVoiceProvider);
     if (settings?.on != true) return;
+    if (ambient && generation == _voiceGeneration) _latestAmbientBubble = bubble;
     final ready = await _speaker.ready(settings!);
-    if (!ready || !active || generation != _voiceGeneration) return;
+    if (!ready || !active || generation != _voiceGeneration || (ambient && _latestAmbientBubble != bubble)) return;
     // A screen line never waits behind her reply; it only replaces another screen line.
     if (ambient && _voices.values.any((line) => !line.ambient)) return;
     // Counted in sentences: a long one split into parts is still one.

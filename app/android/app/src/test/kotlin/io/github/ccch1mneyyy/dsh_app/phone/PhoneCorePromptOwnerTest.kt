@@ -5,11 +5,14 @@ import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillRoute
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillOutcomes
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillDrafts
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillNavigationWitness
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDispatch
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeWait
 import io.github.ccch1mneyyy.dsh_app.runtime.PhoneSkillBundleReader
 import java.time.ZoneId
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -37,7 +40,6 @@ class PhoneCorePromptOwnerTest {
     private var prepareSystem: () -> Unit = {}
     private var afterRejectedStart: () -> Unit = {}
     private var afterStart: () -> Unit = {}
-    private var settle: () -> Unit = {}
     private var launchResult = SysResult(true, "launched")
     private var preparedTarget: SystemTarget = SystemTarget.Known(AppEntry("Example", PhoneAppIdentity("example.app", 10123)))
     private var preparedPackage: String? = null
@@ -75,7 +77,7 @@ class PhoneCorePromptOwnerTest {
         override fun zone() = ZoneId.of("UTC")
         override fun notifyFix(kind: String) {}
         override fun beforeHandoff(screen: PhoneScreen, owner: PhoneTasks.Owner): String? { beforeHandoff(owner); return null }
-        override fun sleep(ms: Long) { settle() }
+        override fun sleep(ms: Long) = error("Launch settling must use the driver wait")
         override fun system() = object : SystemApi {
             override fun apps(): List<AppEntry> { lookup(); return listOf(AppEntry("Example", PhoneAppIdentity("example.app", 10123))) }
             override fun isInstalled(pkg: String) = true
@@ -135,6 +137,12 @@ class PhoneCorePromptOwnerTest {
                 }
                 override fun close() { focusCloses++ }
             })
+        }
+        var awaitCalls = 0
+        var awaiting: () -> RuntimeDispatch? = { null }
+        override fun awaitRuntime(wait: RuntimeWait): RuntimeDispatch? {
+            awaitCalls++
+            return awaiting()
         }
         var reads = 0
         var writes = 0
@@ -251,6 +259,69 @@ class PhoneCorePromptOwnerTest {
     private fun openUrl() = core.call(PhoneToolCatalog.OPEN, mapOf("url" to "https://example.com"))
     private fun shareIntent() = core.call(PhoneToolCatalog.INTENT,
         mapOf("kind" to "share", "app" to "example.app", "text" to "example"))
+
+    @Test fun intentConfirmationCrossingTheParentDeadlineCannotStart() =
+        intentAtParentDeadline(remainingAtStart = 0L, expectedDecision = "timeout")
+
+    @Test fun intentConfirmationWithinTheParentDeadlineStillStartsOnce() =
+        intentAtParentDeadline(remainingAtStart = 20L, expectedDecision = "ok")
+
+    @Test fun intentPreparationCrossingTheParentDeadlineCannotStart() =
+        intentAtParentDeadline(remainingAtStart = 0L, expectedDecision = "timeout", expireBeforeCommit = true)
+
+    @Test fun intentCancellationBeforeTheParentDeadlineKeepsItsCause() =
+        intentAtParentDeadline(remainingAtStart = 0L, expectedDecision = "stopped", cancelled = true)
+
+    private fun intentAtParentDeadline(remainingAtStart: Long, expectedDecision: String,
+                                       expireBeforeCommit: Boolean = false, cancelled: Boolean = false) {
+        val remaining = AtomicLong(20L)
+        var recordedDeadline: Boolean? = null
+        val owner = (tasks.begin() as PhoneTasks.Begin.Go).owner
+        var startBoundaries = 0
+        if (!expireBeforeCommit) preparedTarget = SystemTarget.Unknown
+        confirm = {
+            assertTrue(tasks.isCurrent(owner))
+            assertFalse(Thread.currentThread().isInterrupted)
+            if (cancelled) recordedDeadline = false
+            remaining.set(remainingAtStart)
+            Decision.ALLOW_ONCE
+        }
+        prepareSystem = {
+            startBoundaries++
+            assertTrue(tasks.isCurrent(owner))
+            assertFalse(Thread.currentThread().isInterrupted)
+            if (expireBeforeCommit) remaining.set(remainingAtStart)
+        }
+        val call = (core.prepareCall(PhoneToolCatalog.INTENT,
+            mapOf("kind" to "settings", "page" to "wifi"), owner) as Either.Right).value
+        // Advance only the admission budget; a positive fixed clock keeps worker polling
+        // from cancelling first and preserves Scope.userWait's waitingSince sentinel.
+        val executionWorker = SerialWorker("intent-deadline", { 1L }, { it.await(1, TimeUnit.SECONDS) })
+        val result = try {
+            core.call(call, executionWorker, remainingMs = remaining::get, deadlineReached = { recordedDeadline })
+        } finally { executionWorker.shutdown() }
+        val diagnostic = "decision=${core.log.last()?.decision}, starts=$intents, reads=${main.reads}, " +
+            "waits=${main.awaitCalls}, confirms=$asked, boundary=$startBoundaries, text=${result.text}"
+        val expectedStarts = if (expectedDecision == "ok") 1 else 0
+        assertEquals(diagnostic, 1, startBoundaries)
+        assertEquals(diagnostic, if (expireBeforeCommit) 0 else 1, asked)
+        assertTrue(diagnostic, tasks.isCurrent(owner))
+        assertEquals(diagnostic, expectedStarts, intents)
+        assertEquals(diagnostic, 0, launches + urls)
+        assertEquals(diagnostic, expectedStarts, main.reads)
+        assertEquals(diagnostic, expectedStarts, main.awaitCalls)
+        assertEquals(diagnostic, 0, background.reads + background.awaitCalls)
+        assertEquals(diagnostic, expectedDecision, core.log.last()?.decision)
+        assertEquals(diagnostic, expectedStarts == 0, result.isError)
+        if (expectedStarts == 1) {
+            assertSame(preparedPlan, startedPlan)
+            assertTrue(diagnostic, result.text.contains("attempted"))
+        } else {
+            assertNull(startedPlan)
+            assertFalse(diagnostic, result.text.contains("attempted"))
+            assertEquals(diagnostic, expectedDecision == "timeout", result.text.contains("总期限"))
+        }
+    }
 
     @Test fun everySystemEntryUsesOneManualReviewAndNeverRepeatsTheLaunch() {
         reviewRequired = true
@@ -511,6 +582,36 @@ class PhoneCorePromptOwnerTest {
         assertEquals(0, launches + urls + intents)
     }
 
+    @Test fun pauseBeforeAppStartPreventsTheSystemDispatch() = pausedSystemStart(call = ::openApp)
+
+    @Test fun pauseBeforeUrlStartPreventsTheSystemDispatch() = pausedSystemStart(call = ::openUrl)
+
+    @Test fun pauseBeforeIntentStartPreventsTheSystemDispatch() = pausedSystemStart(call = ::shareIntent)
+
+    @Test fun pauseBeforePlanOpenPreventsTheSystemDispatch() {
+        confirm = { Decision.ALLOW_APP_FOR_TASK }
+        pausedSystemStart(confirmations = 1) {
+            core.call(PhoneToolCatalog.RUN, mapOf("steps" to listOf(
+                mapOf("do" to "open", "app" to "example.app"))))
+        }
+    }
+
+    private fun pausedSystemStart(confirmations: Int = 0, call: () -> ToolOutput) {
+        var reached = 0
+        prepareSystem = {
+            reached++
+            assertTrue(tasks.setPausedIfCurrent(checkNotNull(tasks.activeOwner()), true))
+        }
+        val result = call()
+        assertEquals("the final system start boundary must be reached", 1, reached)
+        assertEquals("a paused task must not submit a system start", 0, launches + urls + intents)
+        assertTrue(result.text, result.isError)
+        assertTrue(tasks.isPaused)
+        assertEquals(0, main.reads + background.reads)
+        assertEquals(0, main.awaitCalls + background.awaitCalls)
+        assertEquals(confirmations, asked)
+    }
+
     @Test fun aCommittedLateStartCannotRenameOrReadTheSuccessor() {
         afterStart = { replace(); tasks.setApp("successor") }
         assertTrue(openApp().isError)
@@ -762,13 +863,14 @@ class PhoneCorePromptOwnerTest {
     }
 
     @Test fun stoppingDuringSettlePreservesTheReturnedSystemResultWithoutReading() {
-        settle = { tasks.stop("stop during settle") }
+        main.awaiting = { tasks.stop("stop during settle"); null }
         val result = openApp()
         assertTrue(result.isError)
         assertTrue(result.text.startsWith(PhoneTasks.STOPPED_MESSAGE))
         assertTrue(result.text.contains("launched"))
         assertNull(result.image)
         assertEquals(1, launches)
+        assertEquals(1, main.awaitCalls)
         assertEquals(0, main.reads)
         assertEquals("stopped", core.log.last()!!.decision)
         assertTrue(core.log.last()!!.summary.contains("已尝试"))
@@ -776,15 +878,64 @@ class PhoneCorePromptOwnerTest {
     }
 
     @Test fun interruptedSettlePreservesTheReturnedSystemResult() {
-        settle = { throw InterruptedException("settle interrupted") }
+        main.awaiting = { throw InterruptedException("settle interrupted") }
         val result = openApp()
         assertTrue(result.isError)
         assertTrue(result.text.startsWith(PhoneTasks.STOPPED_MESSAGE))
         assertTrue(result.text.contains("launched"))
+        assertNull(result.image)
         assertEquals(1, launches)
+        assertEquals(1, main.awaitCalls)
         assertEquals(0, main.reads)
         assertEquals("stopped", core.log.last()!!.decision)
         assertTrue(core.log.last()!!.summary.contains("已尝试"))
+    }
+
+    @Test fun boundStoppingDuringSettlePreservesTheReturnedSystemResultWithoutReading() {
+        val owner = (tasks.begin() as PhoneTasks.Begin.Go).owner
+        boundMain = PhoneTaskObservations(tasks).bind(main, owner)
+        main.awaiting = { tasks.stop("stop during settle"); null }
+        assertStoppedSystemReceipt(openApp())
+    }
+
+    @Test fun boundInterruptedSettlePreservesTheReturnedSystemResultWithoutReading() {
+        val owner = (tasks.begin() as PhoneTasks.Begin.Go).owner
+        boundMain = PhoneTaskObservations(tasks).bind(main, owner)
+        main.awaiting = { throw InterruptedException("settle interrupted") }
+        assertStoppedSystemReceipt(openApp())
+    }
+
+    @Test fun boundSystemReceiptDoesNotCarryAnEarlierScreenAfterStop() {
+        val owner = (tasks.begin() as PhoneTasks.Begin.Go).owner
+        boundMain = PhoneTaskObservations(tasks).bind(main, owner)
+        main.observedText = "OLD_PRIVATE_SCREEN [1] Continue"
+        main.observedImage = byteArrayOf(1, 2, 3)
+        boundMain!!.observe(detail = false, image = true)
+        main.reads = 0
+        main.awaiting = { tasks.stop("stop during settle"); null }
+        val result = openApp()
+        assertStoppedSystemReceipt(result)
+        assertFalse(result.text.contains("OLD_PRIVATE_SCREEN"))
+        assertFalse(result.text.contains("[1]"))
+    }
+
+    private fun assertStoppedSystemReceipt(result: ToolOutput) {
+        assertTrue(result.text, result.isError)
+        assertTrue(result.text, result.text.startsWith(PhoneTasks.STOPPED_MESSAGE))
+        assertTrue(result.text, result.text.contains("launched"))
+        assertNull(result.image)
+        assertNull(result.openedPackage)
+        assertEquals(1, launches)
+        assertEquals(1, main.awaitCalls)
+        assertEquals(0, main.reads)
+        assertEquals("stopped", core.log.last()!!.decision)
+        assertTrue(core.log.last()!!.summary.contains("已尝试"))
+        assertFalse(core.log.last()!!.summary.contains("launched"))
+        val plan = checkNotNull(result.nativePlanResult)
+        assertEquals(io.github.ccch1mneyyy.dsh_app.phone.runtime.PlanOutcome.STOPPED, plan.outcome)
+        assertNull(plan.screen)
+        assertTrue(plan.candidates.isEmpty())
+        assertTrue(plan.steps.all { it.resolved == null && it.output == null })
     }
 
     @Test fun aFailedSystemReturnIsPreservedWhenItsOwnerWasReplaced() {

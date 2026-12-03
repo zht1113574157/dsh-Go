@@ -20,6 +20,8 @@ class CompanionScreenObserver {
     agent.onScreenCost = _costCallback;
     _routeCallback = _routeChanged;
     agent.onScreenRouteChanged = _routeCallback;
+    _cancelCallback = _retireSample;
+    agent.onScreenCancelled = _cancelCallback;
     state.addListener(_schedule);
   }
   final CompanionAgent agent;
@@ -30,6 +32,7 @@ class CompanionScreenObserver {
   late final void Function(String) _userCallback;
   late final void Function(String, int, double?) _costCallback;
   late final void Function() _routeCallback;
+  late final void Function() _cancelCallback;
   StreamSubscription<dynamic>? _subscription;
   Timer? _timer;
   bool _active = false;
@@ -110,6 +113,7 @@ class CompanionScreenObserver {
     if (agent.onScreenUserText == _userCallback) agent.onScreenUserText = null;
     if (agent.onScreenCost == _costCallback) agent.onScreenCost = null;
     if (agent.onScreenRouteChanged == _routeCallback) agent.onScreenRouteChanged = null;
+    if (agent.onScreenCancelled == _cancelCallback) agent.onScreenCancelled = null;
     state.dispose();
   }
 
@@ -216,9 +220,14 @@ class CompanionScreenObserver {
     return route;
   }
 
-  void _cancel() {
+  // Agent stop/restart also retires a decoded quip waiting on a native reply.
+  // This callback only drops the sample; it never cancels the Agent again.
+  void _retireSample() {
     _generation++;
     _inFlightSample = null;
+  }
+
+  void _cancel() {
     agent.cancelScreenObservation();
   }
 
@@ -239,7 +248,7 @@ class CompanionScreenObserver {
 
   void _userSaid(String words) {
     _cancel();
-    _pace.userSpoke(agent.lastUserInteractionAtMs);
+    _pace.userSpoke(agent.lastUserInteractionElapsedMs);
     final command = words.trim().replaceAll(RegExp(r'[。！!？?]+$'), '');
     final op = command == '别看了'
         ? 'pause'
@@ -302,20 +311,21 @@ class CompanionScreenObserver {
   }
 
   Future<void> _tick() async {
-    _pace.userSpoke(agent.lastUserInteractionAtMs);
+    _pace.userSpoke(agent.lastUserInteractionElapsedMs);
     if (!_enabled) return;
     if (_sampling) {
       await _checkInFlight();
       return;
     }
     if (agent.running) return;
+    if (!_pace.cheapDue(agent.screenElapsedMs)) return;
     _sampling = true;
     final generation = _generation;
     try {
       // Capability discovery sends no model request or screen data. Capture
       // pixels only after that explicit route is supported; other routes keep
       // the original text path before any model handoff occurs.
-      final vision = _pace.cheapDue(DateTime.now().millisecondsSinceEpoch) ? await _refreshVision() : null;
+      final vision = _pace.cheapDue(agent.screenElapsedMs) ? await _refreshVision() : null;
       if (!_enabled || generation != _generation || (vision != null && !vision.isCurrent())) return;
       final sample = await _channel.invokeMapMethod<String, Object?>(
         'companionScreenSample',
@@ -323,7 +333,7 @@ class CompanionScreenObserver {
       );
       if (!_enabled || generation != _generation || sample?['status'] != 'observed') return;
       final token = sample!['sample_id'];
-      final now = DateTime.now().millisecondsSinceEpoch;
+      final now = agent.screenElapsedMs;
       if (token is! String ||
           sample['text'] is! String ||
           sample['package_name'] is! String ||
@@ -371,14 +381,14 @@ class CompanionScreenObserver {
               '${sampleText.runes.length} 字 · ${sampleText.split('\n').where((l) => l.trim().isNotEmpty).length} 行',
         );
       }
-      final reading = CompanionScreenReading.parse(
-        await agent.classifyScreen(
-          context: context,
-          vision: image == null ? null : vision,
-          image: image,
-          isCurrentObservation: () => _valid(token, generation),
-        ),
+      final classification = await agent.classifyScreen(
+        context: context,
+        vision: image == null ? null : vision,
+        image: image,
+        isCurrentObservation: () => _valid(token, generation),
       );
+      if (classification == null) return;
+      final reading = CompanionScreenReading.parse(classification.reading);
       if (reading == null || !await _valid(token, generation)) return;
       // The classification reading completes the feed entry recorded above;
       // without a live visit there is no classification and the entry keeps
@@ -391,12 +401,14 @@ class CompanionScreenObserver {
       // This is only a local same-day activity label; no screenshot or source text.
       await _channel.invokeMethod<Object?>('companionScreenState', {'op': 'note', 'scene': reading.scene});
       if (!_enabled || generation != _generation) return;
-      final spokeAt = DateTime.now().millisecondsSinceEpoch;
+      final spokeAt = agent.screenElapsedMs;
       var shown = false;
+      var linePermitted = false;
       if (_pace.seriousDue(spokeAt, reading, userBusy: sample['busy'] != false) &&
           await _permit('serious', token) &&
           _enabled &&
           generation == _generation) {
+        linePermitted = true;
         _pace.seriousStarted(spokeAt);
         shown = await agent.observeScreen(
           context: {
@@ -414,17 +426,21 @@ class CompanionScreenObserver {
           _enabled &&
           generation == _generation &&
           _pace.quipIsNew(reading.quip) &&
-          // Every line she says, a quip too, counts toward an hourly limit the person set.
-          await _permit('serious', token) &&
+          // What she said lately, kept on this phone: survives a restart, and
+          // counts her asides as well as her quips.
+          !agent.screenLineRepeats(reading.quip) &&
+          // A fallback quip shares the slot already reserved for this observation.
+          (linePermitted || await _permit('serious', token)) &&
           await _valid(token, generation)) {
         shown = await agent.presentScreenQuip(
           text: reading.quip,
           emotion: reading.emotion,
           observedAtMs: sample['observed_at_ms']! as int,
+          source: classification.source,
           app: sample['package_name']! as String,
           scene: reading.scene,
         );
-        if (shown) _pace.shown(DateTime.now().millisecondsSinceEpoch, reading, quip: true);
+        if (shown) _pace.shown(agent.screenElapsedMs, reading, quip: true);
       }
       if (shown) {
         companionTestLog.record(
