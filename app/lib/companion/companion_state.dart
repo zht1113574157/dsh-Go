@@ -156,6 +156,16 @@ class CompanionSessions extends Notifier<Map<String, CompanionBinding>> {
       _ensure(companionBundledCharacterKey, memoryArchiveId, memoryControlRevision,
           memoryHistoryAfterSeq: memoryHistoryAfterSeq);
 
+  /// (fork) The binding whose live session is [sessionId], whatever key
+  /// (host or character) it sits under. ChatController's older-history
+  /// continuation uses this to find the prior chain for its session.
+  CompanionBinding? bySession(String sessionId) {
+    for (final binding in state.values) {
+      if (binding.sessionId == sessionId) return binding;
+    }
+    return null;
+  }
+
   Future<CompanionBinding> ensureForCharacter(
     String? sourceKey, {
     String? memoryArchiveId,
@@ -323,7 +333,13 @@ class CompanionSessions extends Notifier<Map<String, CompanionBinding>> {
             if (!existing.full) '旧绑定不是完整模式',
             if (replaceSessionId == existing.sessionId) '调用方指定替换该会话',
           ].join('、')}',
-          detail: '旧会话 ${existing.sessionId}',
+          // (fork) Machine-facing detail: the ids and the chain as of this
+          // replacement — a restart diagnosis reads them without asking
+          // anyone to guess what was bound before.
+          detail: 'old_session_id=${existing.sessionId}'
+              ' old_prior=[${existing.priorSessionIds.join(',')}]'
+              ' new_prior=[${[existing.sessionId, ...existing.priorSessionIds].join(',')}]'
+              ' engine_archived=[${ref.read(sessionsProvider.notifier).archivedIds.join(',')}]',
         );
         if (!startNew) await archiveExisting();
       }
@@ -340,8 +356,12 @@ class CompanionSessions extends Notifier<Map<String, CompanionBinding>> {
         memoryControlRevision: memoryControlRevision,
         phoneScreenAfterSeq: screenAfterSeq,
         // (fork) The conversation replaced by this new one stays readable
-        // above the new session's history in her room.
-        priorSessionIds: existing == null || gone
+        // above the new session's history in her room. Delisted by the
+        // engine (gone) still counts: the transcript lives on even after
+        // the engine drops the id from its list — the 12-04 session read
+        // 497 lines from one such id — and a genuinely unreadable prior
+        // fails softly at the reader instead of here.
+        priorSessionIds: existing == null
             ? const []
             : [existing.sessionId, ...existing.priorSessionIds],
       );

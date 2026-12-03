@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../companion/companion_state.dart';
+import '../companion/companion_test_log.dart';
 import '../diagnostics/app_error_log.dart';
 import '../l10n/l10n.dart';
 import '../usage/usage_stats.dart';
@@ -267,6 +269,7 @@ class CommandNotice {
 class ChatState {
   const ChatState({
     this.items = const [],
+    this.hasMorePriorHistory = false,
     this.running = false,
     this.streamLost = false,
     this.syncing = false,
@@ -296,6 +299,12 @@ class ChatState {
 
   final List<ChatItem> items;
   final bool running;
+
+  /// (fork) Her prior conversations from this session's binding still
+  /// unread: scrolling to the top continues into them (see ChatController.
+  /// loadOlder). Independent of [hasMoreHistory], which covers only this
+  /// session's own transcript.
+  final bool hasMorePriorHistory;
 
   /// The live stream ended with an error; what is shown stays until the next
   /// snapshot.
@@ -401,6 +410,7 @@ class ChatState {
     List<CommandNotice>? commands,
   }) => ChatState(
     items: items,
+    hasMorePriorHistory: hasMorePriorHistory,
     running: running,
     streamLost: streamLost ?? this.streamLost,
     syncing: syncing ?? this.syncing,
@@ -432,6 +442,23 @@ class ChatState {
 /// Folds `DshClient.watch(sessionId)` into [ChatState] through [ChatTranscript].
 class ChatController extends Notifier<ChatState> {
   final _interactions = <Object, bool Function()>{};
+
+  // (fork) The prior-conversation continuation state: her previous
+  // conversations, loaded one page at a time above this session's
+  // transcript as one continuous read (see _loadPriorOlder).
+  /// Prior chain. Frozen at the first read once loading started — a later
+  /// rotation extends the chain's head, which belongs to the new session's
+  /// controller, not this one's indices.
+  List<String>? _priorChain;
+  /// Loaded segments, index-matched to the chain: each holds its prior
+  /// conversation's converted items, oldest first.
+  final _priorSegments = <List<ChatItem>>[];
+  /// The chain index whose next page is still unread.
+  int _priorIndex = 0;
+  /// Within the current prior segment: the seq the next page loads before.
+  int? _priorBeforeSeq;
+  /// Per prior id: the anchor seq (its asOfSeq) its pages read through.
+  final _priorAnchors = <String, int>{};
 
   /// Only conversation screens own interaction leases. Acquiring or regaining
   /// one never replaces the data follow or retires a first message's wait.
@@ -1176,7 +1203,12 @@ class ChatController extends Notifier<ChatState> {
   void _publish({bool freshSnapshot = false}) {
     _dirty = false;
     _moving.removeWhere((_, operation) => !_currentOperation(operation));
-    final items = _transcript.items;
+    final items = [
+      // (fork) Her prior conversations, oldest first, above this session's
+      // own transcript — one continuous read, nothing deleted.
+      ..._priorItems(),
+      ..._transcript.items,
+    ];
     final running = _transcript.running;
     if (!running) {
       _stopTimeout?.cancel();
@@ -1225,6 +1257,7 @@ class ChatController extends Notifier<ChatState> {
       approvals: _transcript.pendingApprovals.values.toList(),
       questions: _transcript.pendingQuestions.values.toList(),
       hasMoreHistory: _transcript.hasMoreHistory,
+      hasMorePriorHistory: _hasUnreadPrior(),
       loading: false,
       loadingOlder: state.loadingOlder,
       error: freshSnapshot ? null : state.error,
@@ -2222,12 +2255,42 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
+  Iterable<ChatItem> _priorItems() sync* {
+    // The newest prior conversation sits at index 0 and reads closest to
+    // the current transcript; the oldest ends up first on screen.
+    for (final segment in _priorSegments.reversed) {
+      yield* segment;
+    }
+  }
+
+  /// Whether the binding still has prior conversations this controller has
+  /// not loaded. An empty chain (first conversation ever, or an unchained
+  /// replacement) reports false and scroll-at-top stays inert.
+  bool _hasUnreadPrior() {
+    if (_priorIndex > 0 || _priorSegments.isNotEmpty) return _priorIndex < (_priorChain?.length ?? 0);
+    return _bindingPriorChain().isNotEmpty;
+  }
+
+  List<String> _bindingPriorChain() {
+    final binding = ref.read(companionSessionsProvider.notifier).bySession(sessionId);
+    return binding?.priorSessionIds ?? const <String>[];
+  }
+
   Future<void> loadOlder() async {
     final client = _client;
-    final oldest = _transcript.oldestSeq;
-    if (client == null || oldest == null || !_transcript.hasMoreHistory || state.loadingOlder) {
+    if (client == null || state.loadingOlder) return;
+    if (_transcript.hasMoreHistory && _transcript.oldestSeq != null) {
+      await _loadOwnOlder(client);
       return;
     }
+    // (fork) This session's transcript is exhausted (or empty): scrolling
+    // on continues into the prior conversations of the binding's chain.
+    await _loadPriorOlder(client);
+  }
+
+  Future<void> _loadOwnOlder(DshClient client) async {
+    final oldest = _transcript.oldestSeq;
+    if (oldest == null) return;
     final owner = ref;
     final generation = client.mux.generation;
     final request = _historyRead = Object();
@@ -2262,6 +2325,140 @@ class ChatController extends Notifier<ChatState> {
       _historyRead = null;
       state = state.copyWith(loadingOlder: false, error: chatErrorText(e, action: appL10n.stateChatHistoryFailed));
     }
+  }
+
+  /// (fork) Loads the next unread page of a prior conversation from the
+  /// binding's chain and prepends it above the transcript. Read failures
+  /// (a delisted id, an unreachable host, a timeout) skip that segment
+  /// quietly — the live conversation is untouched — and every skip and
+  /// page is logged (主对话接续 lines) for the AI-side diagnosis.
+  Future<void> _loadPriorOlder(DshClient client) async {
+    // (fork) An empty room never starts the chain by itself: a fresh
+    // conversation begins quiet and clean, and only what it has said
+    // scrolls on into the conversation it replaced. The log panel's
+    // automatic fill-up (its entries are empty) lands here too — this gate
+    // is what keeps that fill from prefetching the old conversation.
+    if (_priorSegments.isEmpty && _transcript.items.isEmpty) return;
+    // Freeze the chain once loading has begun; before that, take the
+    // freshest chain (the binding may still be landing).
+    if (_priorIndex == 0 && _priorSegments.isEmpty) {
+      _priorChain = _bindingPriorChain();
+    }
+    _priorChain ??= _bindingPriorChain();
+    final chain = _priorChain!;
+    if (_priorIndex >= chain.length || state.loadingOlder) return;
+    final priorId = chain[_priorIndex];
+    state = state.copyWith(loadingOlder: true);
+    final tier = (_priorIndex + 1) * 1000000000;
+    try {
+      // The segment's first page anchors at its newest seq (asOfSeq);
+      // later pages of the same segment page with beforeSeq below that.
+      final int anchor;
+      final cachedAnchor = _priorAnchors[priorId];
+      if (cachedAnchor != null) {
+        anchor = cachedAnchor;
+      } else {
+        final probed = await client.projections(priorId).timeout(const Duration(seconds: 8));
+        anchor = probed?.asOfSeq ?? -1;
+      }
+      if (anchor < 0) {
+        companionTestLog.record(
+          CompanionTestLogKind.host,
+          '主对话接续跳过：前会话在引擎无投影',
+          detail: 'prior_session_id=$priorId chain_index=$_priorIndex chain=[${chain.join(',')}]',
+        );
+        _priorSegments.add(const []);
+        _priorIndex++;
+        return;
+      }
+      _priorAnchors[priorId] = anchor;
+      final page = await client
+          .history(
+            priorId,
+            throughSeq: anchor,
+            beforeSeq: _priorBeforeSeq,
+            maxMessages: 500,
+            turnWindow: const TurnWindow(50, 2),
+          )
+          .timeout(const Duration(seconds: 8));
+      final oldSegment = _priorSegments.length == _priorIndex ? const <ChatItem>[] : _priorSegments[_priorIndex];
+      final items = _priorPageItems(page.events, tier);
+      if (_priorSegments.length == _priorIndex) _priorSegments.add(const []);
+      _priorSegments[_priorIndex] = [...items, ...oldSegment];
+      companionTestLog.record(
+        CompanionTestLogKind.host,
+        '主对话接续读取',
+        detail: 'prior_session_id=$priorId chain_index=$_priorIndex'
+            ' page_events=${page.events.length} page_items=${items.length}'
+            ' page_has_more=${page.hasMore}'
+            ' oldest_seq=${page.events.isEmpty ? '-' : page.events.first.seq}',
+      );
+      if (page.hasMore && page.events.isNotEmpty) {
+        _priorBeforeSeq = page.events.first.seq;
+      } else {
+        _priorBeforeSeq = null;
+        _priorIndex++;
+      }
+      _publish();
+    } catch (e) {
+      companionTestLog.record(
+        CompanionTestLogKind.host,
+        '主对话接续读取失败，跳过该段',
+        detail: 'prior_session_id=$priorId chain_index=$_priorIndex error=$e',
+      );
+      if (_priorSegments.length == _priorIndex) _priorSegments.add(const []);
+      _priorBeforeSeq = null;
+      _priorIndex++;
+      _publish();
+    } finally {
+      state = state.copyWith(loadingOlder: false);
+    }
+  }
+
+  /// Converts one history page of a prior conversation into chat items.
+  /// Human prompts and assistant messages only, mirroring ChatTranscript's
+  /// own rendering: the tool runs and notices of an older conversation are
+  /// not part of the continuous read. Seq gains the segment's tier offset
+  /// so item keys stay unique across sessions (each counts from small
+  /// numbers) while pages keep their order.
+  List<ChatItem> _priorPageItems(List<SessionLogEvent> events, int tier) {
+    final out = <ChatItem>[];
+    for (final event in events) {
+      switch (event) {
+        case UserMessageEvent(:final message) when event.isHumanPrompt:
+          out.add(
+            UserChatItem(
+              seq: event.seq + tier,
+              time: event.time,
+              text: message.text,
+              images: message.parts.whereType<ImagePart>().map((p) => p.attachment).toList(),
+              files: message.parts.whereType<FilePart>().map((p) => p.attachment).toList(),
+              sourceKind: message.source.kind,
+            ),
+          );
+        case AssistantMessageEvent(:final message):
+          final text = message.text;
+          final reasoning = message.reasoning;
+          if (text.trim().isEmpty && reasoning.trim().isEmpty && !event.interrupted) break;
+          out.add(
+            AssistantChatItem(
+              id: 'p$tier-a${event.seq}',
+              seq: event.seq + tier,
+              time: event.time,
+              text: text,
+              reasoning: reasoning,
+              interrupted: event.interrupted,
+              isFinalAnswer: message.isFinalAnswer,
+              screenLine: message.id.startsWith('screen:'),
+              usage: event.usage,
+              model: message.source.model,
+            ),
+          );
+        default:
+          break;
+      }
+    }
+    return out;
   }
 
   void dismissError() => state = state.copyWith(clearError: true);

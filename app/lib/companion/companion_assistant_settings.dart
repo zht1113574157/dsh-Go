@@ -2,7 +2,10 @@
 // context (spec §3.7). Persisted in SharedPreferences, default on, effective
 // immediately: the host and the screen observer read this instance directly,
 // and the host listens to it to start/stop the triage when the bridge flips.
+import 'dart:io' show File;
+
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'companion_test_log.dart';
@@ -55,6 +58,15 @@ class PersonalAssistantSettings extends ChangeNotifier {
     _screenMemory = prefs.getBool(screenMemoryKey) ?? true;
     _testLog = prefs.getBool(testLogKey) ?? true;
     companionTestLog.enabled = _testLog;
+    // (fork) The log outlives restarts now: attach it to its JSONL store so
+    // the lines recorded before this restart (rotation reasons included)
+    // are still there for the next diagnosis.
+    try {
+      final dir = await getApplicationSupportDirectory();
+      await companionTestLog.attachStore(File('${dir.path}/companion-test-log.jsonl'));
+    } catch (_) {
+      // No writable store (embedders, tests): in-memory log still works.
+    }
     _loaded = true;
     // The settings page shows defaults until this completes; notify so its
     // ListenableBuilder rebuilds with the stored values.

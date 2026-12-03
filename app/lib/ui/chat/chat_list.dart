@@ -650,7 +650,9 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
   void _maybeLoadOlder(ScrollMetrics metrics) {
     if (metrics.pixels - metrics.minScrollExtent > 800) return;
     final state = ref.read(chatProvider(widget.sessionId));
-    if (state.hasMoreHistory && !state.loadingOlder && !state.loading) {
+    // (fork) Her prior conversations continue the read past the transcript:
+    // an empty new room scrolls nothing, so it never prefetches the chain.
+    if ((state.hasMoreHistory || state.hasMorePriorHistory) && !state.loadingOlder && !state.loading) {
       ref.read(chatProvider(widget.sessionId).notifier).loadOlder();
     }
   }

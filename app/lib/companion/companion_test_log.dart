@@ -5,12 +5,18 @@
 // diagnostics bundle. This log records what happened, when, and why, so a
 // test build can be diagnosed from its exported file alone.
 //
-// In-memory ring buffer, max 400 entries, local only, never uploaded.
+// Ring buffer of the last [maxEntries] entries, mirrored to a local JSONL
+// file (see attachStore) so a restart keeps the log: the rotation reasons
+// survive, because an in-memory-only log lost exactly the lines recorded
+// before the restart. Local only, never uploaded.
 // Text snippets are truncated to 200 runes and secret-like content
 // (verification codes, passwords) is masked before it is stored.
 // Enabled by the test-log toggle in PersonalAssistantSettings (default on);
 // the settings sync this log's `enabled` flag when it loads or changes.
+import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
+import 'dart:io' show File, FileMode;
 
 import 'package:flutter/foundation.dart';
 
@@ -58,10 +64,27 @@ class CompanionTestLog extends ChangeNotifier {
   CompanionTestLog({DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
 
   static const maxEntries = 400;
-  static const maxDetailRunes = 200;
+  /// (fork) Machine-facing diagnostics: AI consumes the exported log, so
+  /// keep more context per line than a human-comfortable 200 would.
+  static const maxDetailRunes = 400;
+
+  /// A persisted file past this many lines is rewritten down to
+  /// [maxFileLines] on attach, so the store cannot grow without bound.
+  static const maxFileLines = 4000;
 
   final DateTime Function() _clock;
   final Queue<CompanionTestLogEntry> _entries = Queue();
+
+  /// (fork) Persistent mirror of the entries. null until attachStore: tests
+  /// and other embedders stay in-memory-only with no file dependency.
+  File? _store;
+
+  /// Bumped on clear/attach so a queued async write from an older generation
+  /// lands in a store that no longer belongs to this log.
+  int _generation = 0;
+
+  /// Serialized appends, fire-and-forget, kept in order.
+  Future<void>? _appendChain;
 
   /// Set by PersonalAssistantSettings.testLog (default on). When false,
   /// record() drops the entry silently.
@@ -72,19 +95,91 @@ class CompanionTestLog extends ChangeNotifier {
   void record(CompanionTestLogKind kind, String message, {String? detail}) {
     if (!enabled) return;
     if (_entries.length == maxEntries) _entries.removeFirst();
-    _entries.addLast(
-      CompanionTestLogEntry(
-        at: _clock(),
-        kind: kind,
-        message: message,
-        detail: detail == null ? null : _sanitize(detail),
-      ),
+    final entry = CompanionTestLogEntry(
+      at: _clock(),
+      kind: kind,
+      message: message,
+      detail: detail == null ? null : _sanitize(detail),
     );
+    _entries.addLast(entry);
+    _persist(entry);
     notifyListeners();
+  }
+
+  /// (fork) Points the log at its persistent store and loads the persisted
+  /// tail into memory, so the test-log page and exports see pre-restart
+  /// lines. A line a future format cannot parse is skipped, not fatal.
+  Future<void> attachStore(File file) async {
+    _store = file;
+    final generation = ++_generation;
+    try {
+      if (await file.exists()) {
+        final lines = await file.readAsLines();
+        if (lines.length > maxFileLines) {
+          final kept = lines.sublist(lines.length - 2000);
+          await file.writeAsString(kept.join('\n') + '\n');
+        }
+        final persisted = <CompanionTestLogEntry>[];
+        for (final line in lines.reversed) {
+          if (line.isEmpty) continue;
+          try {
+            final map = jsonDecode(line) as Map<String, Object?>;
+            var kind = CompanionTestLogKind.host;
+            for (final k in CompanionTestLogKind.values) {
+              if (k.name == map['k']) {
+                kind = k;
+                break;
+              }
+            }
+            persisted.add(CompanionTestLogEntry(
+              at: DateTime.parse(map['t'] as String),
+              kind: kind,
+              message: map['m'] as String,
+              detail: map['d'] as String?,
+            ));
+          } catch (_) {
+            // A corrupt or future-format line: skipped, the rest still loads.
+          }
+          if (persisted.length == maxEntries) break;
+        }
+        _entries.addAll(persisted.reversed);
+      }
+    } catch (_) {
+      // Unreadable store: the in-memory log starts fresh, new lines still
+      // append; a broken store never takes the app down with it.
+    }
+    if (generation != _generation) return; // superseded by clear()
+    notifyListeners();
+  }
+
+  void _persist(CompanionTestLogEntry entry) {
+    final file = _store;
+    if (file == null) return;
+    final generation = _generation;
+    final line = jsonEncode({
+      't': entry.at.toIso8601String(),
+      'k': entry.kind.name,
+      'm': entry.message,
+      if (entry.detail != null) 'd': entry.detail,
+    });
+    _appendChain = (_appendChain ?? Future<void>.value()).then((_) async {
+      if (generation != _generation) return;
+      try {
+        await file.writeAsString('$line\n', mode: FileMode.append);
+      } catch (_) {
+        // A dropped line is acceptable; the log must never block the app.
+      }
+    });
   }
 
   void clear() {
     _entries.clear();
+    _generation++;
+    _appendChain = null;
+    final file = _store;
+    if (file != null) {
+      unawaited(file.delete().catchError((Object _) {}));
+    }
     notifyListeners();
   }
 
@@ -95,6 +190,7 @@ class CompanionTestLog extends ChangeNotifier {
     buffer.writeln('DSH Go 伙伴测试日志');
     buffer.writeln('导出时间：${DateTime.now().toIso8601String()}');
     buffer.writeln('条数：${_entries.length}');
+    buffer.writeln('持久化：${_store == null ? '关闭（仅内存，重启即丢）' : '开启（JSONL 跨启动）'}');
     buffer.writeln();
     for (final entry in _entries) {
       final time = entry.at.toIso8601String();
@@ -110,6 +206,9 @@ class CompanionTestLog extends ChangeNotifier {
   void resetForTest() {
     _entries.clear();
     enabled = true;
+    _store = null;
+    _generation++;
+    _appendChain = null;
   }
 
   /// Mask secret-like content, then truncate to [maxDetailRunes] runes.

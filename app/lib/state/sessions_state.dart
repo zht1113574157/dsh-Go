@@ -138,6 +138,11 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
   int _appliedRefreshSeq = 0;
   List<SessionSummary> _all = const [];
   Set<String> _archived = const {};
+
+  /// The engine's archived session ids, as last seen by the workspace
+  /// stream. (fork) Exposed for the companion rotation log: it records
+  /// what the engine had archived when a replacement happened.
+  List<String> get archivedIds => List.unmodifiable(_archived);
   ReadListOrigin? _origin;
   Future<List<SessionSummary>>? _buildRead;
 

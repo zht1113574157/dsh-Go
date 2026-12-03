@@ -18,10 +18,14 @@ void main() {
     expect(log.entries.last.message, 'entry 400');
   });
 
-  test('truncates a long detail to 200 runes', () {
+  test('truncates a long detail to 400 runes (fork: machine-facing log)', () {
+    // The fork keeps more context per line than upstream's 200: the
+    // exported log is consumed by an AI reading a diagnosis, not by eye.
     log.record(CompanionTestLogKind.triage, 'm', detail: 'x' * 250);
-    final detail = log.entries.single.detail!;
-    expect(detail.runes.length, 201); // 200 runes + the ellipsis.
+    expect(log.entries.last.detail!.runes.length, 250); // under the cap: kept whole
+    log.record(CompanionTestLogKind.triage, 'm', detail: 'x' * 401);
+    final detail = log.entries.last.detail!;
+    expect(detail.runes.length, 401); // 400 runes + the ellipsis.
     expect(detail.endsWith('…'), isTrue);
   });
 
