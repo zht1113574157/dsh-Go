@@ -51,6 +51,9 @@ class CompanionScreenObserver {
   void start() {
     if (_disposed || _active) return;
     _active = true;
+    // Diagnostic (fork) canary: proves the observer reached native even when
+    // nothing else is logged yet.
+    companionTestLog.record(CompanionTestLogKind.screen, '屏幕观察者启动');
     _subscription ??= _events.receiveBroadcastStream().listen(
       _acceptState,
       onError: (Object error) {
@@ -397,18 +400,26 @@ class CompanionScreenObserver {
       companionTestLog.record(
         CompanionTestLogKind.screen,
         '屏幕分类：${reading.scene} / ${reading.mood} / 显著度 ${reading.salience}',
+        // Diagnostic (fork): the quip the model gave (or none) and whether
+        // the person was busy — the two facts a silent screen turns on.
+        detail: 'quip：${reading.quip.trim().isEmpty ? '(空)' : reading.quip.trim()} · 用户忙：${sample['busy'] == false ? '否' : '是'}',
       );
       // This is only a local same-day activity label; no screenshot or source text.
       await _channel.invokeMethod<Object?>('companionScreenState', {'op': 'note', 'scene': reading.scene});
       if (!_enabled || generation != _generation) return;
       final spokeAt = agent.screenElapsedMs;
+      final userBusy = sample['busy'] != false;
       var shown = false;
       var linePermitted = false;
-      if (_pace.seriousDue(spokeAt, reading, userBusy: sample['busy'] != false) &&
-          await _permit('serious', token) &&
-          _enabled &&
-          generation == _generation) {
+      final asideDueNow = _pace.seriousDue(spokeAt, reading, userBusy: userBusy);
+      var asidePermit = false;
+      if (asideDueNow) {
+        asidePermit = await _permit('serious', token);
+      }
+      var asideTried = false;
+      if (asideDueNow && asidePermit && _enabled && generation == _generation) {
         linePermitted = true;
+        asideTried = true;
         _pace.seriousStarted(spokeAt);
         shown = await agent.observeScreen(
           context: {
@@ -422,31 +433,75 @@ class CompanionScreenObserver {
         );
         if (shown) _pace.shown(spokeAt, reading, quip: false);
       }
+      var quipGatesPassed = false;
+      var quipPermitOk = false;
+      var quipValid = false;
       if (!shown &&
           _enabled &&
           generation == _generation &&
           _pace.quipIsNew(reading.quip) &&
           // What she said lately, kept on this phone: survives a restart, and
           // counts her asides as well as her quips.
-          !agent.screenLineRepeats(reading.quip) &&
-          // A fallback quip shares the slot already reserved for this observation.
-          (linePermitted || await _permit('serious', token)) &&
-          await _valid(token, generation)) {
-        shown = await agent.presentScreenQuip(
-          text: reading.quip,
-          emotion: reading.emotion,
-          observedAtMs: sample['observed_at_ms']! as int,
-          source: classification.source,
-          app: sample['package_name']! as String,
-          scene: reading.scene,
-        );
-        if (shown) _pace.shown(agent.screenElapsedMs, reading, quip: true);
+          !agent.screenLineRepeats(reading.quip)) {
+        quipGatesPassed = true;
+        // A fallback quip shares the slot already reserved for this observation.
+        quipPermitOk = linePermitted || await _permit('serious', token);
+        quipValid = await _valid(token, generation);
+        if (quipPermitOk && quipValid) {
+          shown = await agent.presentScreenQuip(
+            text: reading.quip,
+            emotion: reading.emotion,
+            observedAtMs: sample['observed_at_ms']! as int,
+            source: classification.source,
+            app: sample['package_name']! as String,
+            scene: reading.scene,
+          );
+          if (shown) _pace.shown(agent.screenElapsedMs, reading, quip: true);
+        }
       }
       if (shown) {
         companionTestLog.record(
           CompanionTestLogKind.screen,
           '屏幕开口：${reading.scene}',
           detail: reading.quip,
+        );
+      } else {
+        // Diagnostic (fork): a classification that stayed silent names the
+        // gate that held it, so a quiet screen needs no guessing.
+        final quip = reading.quip.trim();
+        final short = quip.isEmpty
+            ? '(空)'
+            : quip.runes.length > 80
+            ? '${String.fromCharCodes(quip.runes.take(80))}…'
+            : quip;
+        final reasons = <String>[
+          if (!asideDueNow)
+            (userBusy && reading.salience < CompanionScreenPace.busySalience)
+                ? '你在用手机，正题让路（显著度 ${reading.salience} < ${CompanionScreenPace.busySalience}）'
+                : '正题没到节奏或显著度不够（${reading.salience}）'
+          else if (!asidePermit)
+            '正题的许可被拒（每小时限额或静音）'
+          else if (asideTried)
+            '正题开了但没显示成',
+          if (quip.isEmpty)
+            '模型什么都没给（quip 为空，可能因刚说过相近内容）'
+          else if (!quipGatesPassed)
+            (!_enabled || generation != _generation)
+                ? '开口前开关状态变了'
+                : _pace.quipIsNew(reading.quip)
+                ? '随口话与最近看屏说的重复（持久记忆，重启不清）'
+                : '随口话与本次会话近期重复'
+          else if (!quipPermitOk)
+            '随口话的许可被拒'
+          else if (!quipValid)
+            '随口话到嘴边时屏幕已翻页'
+          else
+            '随口话尝试展示但没成功',
+        ];
+        companionTestLog.record(
+          CompanionTestLogKind.screen,
+          '屏幕未开口：${reasons.join('；')}',
+          detail: 'quip：$short',
         );
       }
     } on Object {

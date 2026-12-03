@@ -13,6 +13,7 @@ import '../companion/companion_notice_route.dart';
 import '../companion/companion_screen_observer.dart';
 import '../companion/companion_memory_worker.dart';
 import '../companion/companion_state.dart';
+import '../companion/companion_test_log.dart';
 import '../usage/usage_stats.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
@@ -51,6 +52,10 @@ final companionAgentProvider = Provider<CompanionAgent>((ref) {
   // only runs when this provider is first read (companion room page,
   // always-on service). If neither ever runs, the host never starts — see
   // the startup-coverage note on CompanionNoticeHost.
+  // Diagnostic (fork) canary: logged the moment this provider is first read —
+  // the earliest point of the host chain. A fully empty test log with this
+  // line present means the chain broke between here and host 启动.
+  companionTestLog.record(CompanionTestLogKind.host, 'App agent 创建（host 链起点）');
   final host = CompanionNoticeHost(ref: ref, channel: ref.read(companionNoticesProvider), agent: agent);
   unawaited(host.start());
   ref.onDispose(() {

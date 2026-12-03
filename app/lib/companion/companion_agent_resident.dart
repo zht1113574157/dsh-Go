@@ -259,7 +259,10 @@ extension CompanionAgentAmbient on CompanionAgent {
         );
       }
       return shown;
-    } on Object {
+    } on Object catch (error) {
+      // Diagnostic (fork): the aside's failures used to vanish here, leaving
+      // a classification that spoke to nobody, with no trace.
+      companionTestLog.record(CompanionTestLogKind.error, '屏幕正题失败', detail: '$error');
       return false;
     } finally {
       request.client?.close();

@@ -23,6 +23,7 @@ import '../state/read_list_identity.dart';
 import '../state/run_pulse.dart' show estimateTokens;
 import '../state/settings_state.dart';
 import 'companion_agent_loop.dart';
+import 'companion_test_log.dart';
 import 'companion_agent_phone_tools.dart';
 import 'companion_agent_photo_tools.dart';
 import 'companion_memory_id.dart';
