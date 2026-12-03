@@ -5,10 +5,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 
 import '../l10n/l10n.dart';
+import '../notify/chat_alerts.dart' show companionHostKey;
+import '../notify/notify_channel.dart' show NotifyChannel, NotifyPost;
 import '../pets/overlay_channel.dart';
 import '../speech/speech_settings.dart' show companionEffectiveVoiceProvider;
 
 import '../state/companion_agent_state.dart';
+import '../state/hosts_state.dart' show activeHostProvider;
 import '../state/phone_state.dart' show phoneChannelProvider;
 import 'companion_agent.dart';
 import 'companion_agent_task_ui.dart';
@@ -21,7 +24,7 @@ import 'companion_moves.dart';
 import 'companion_reply.dart';
 import 'companion_residency.dart';
 import 'companion_screen_observer.dart';
-import 'companion_state.dart' show companionNameProvider;
+import 'companion_state.dart' show companionNameProvider, companionSessionsProvider;
 import '../state/companion_agent_state.dart' show companionScreenObserverProvider;
 import 'companion_voice.dart';
 import 'companion_voice_source.dart' show CompanionVoiceSource;
@@ -442,6 +445,11 @@ class CompanionAlwaysOnOwner {
     bool ambient = false,
   }) async {
     final generation = _voiceGeneration;
+    // (fork) The floating bubble and a system notification run in parallel:
+    // tapping the notification opens her main conversation. When the bubble
+    // cannot show (no overlay permission, or the pet was dismissed), the
+    // notification still carries the line, so nothing she said is lost.
+    unawaited(_notifyLine(id: id, text: text, noticeEpoch: noticeEpoch));
     final shown = await overlay.presentCompanion(
       id: id,
       text: text,
@@ -460,6 +468,36 @@ class CompanionAlwaysOnOwner {
       await speech;
     }
     return shown;
+  }
+
+  /// (fork) Her line as a system notification, in parallel with the bubble.
+  /// Tapping opens her main conversation. Best-effort: a failed post never
+  /// affects the bubble, and ambient (screen) lines post without attention so
+  /// they stay silent-style (no sound, no heads-up) alongside the bubble.
+  Future<void> _notifyLine({required String id, required String text, int? noticeEpoch}) async {
+    if (text.trim().isEmpty) return;
+    final host = ref.read(activeHostProvider);
+    final session = ref.read(companionSessionsProvider.notifier).of(host)?.sessionId;
+    if (session == null) return;
+    final name = ref.read(companionNameProvider) ?? '';
+    try {
+      await NotifyChannel().show(
+        NotifyPost(
+          group: 'companion:${companionHostKey(host)}|$session',
+          key: id,
+          attention: false,
+          title: name,
+          text: text,
+          publicText: text,
+          sessionId: session,
+          host: host,
+          kind: 'companion',
+          eventId: id,
+        ),
+      );
+    } on Object {
+      // The bubble remains the primary surface; a failed notification is fine.
+    }
   }
 
   /// Reads [words] aloud in her voice when it is on; her mouth moves along in

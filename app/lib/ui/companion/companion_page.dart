@@ -256,6 +256,13 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     List<({String id, DateTime at, String text})> lines,
   })? _savedScreenLines;
 
+  /// (fork) Entries from her immediately previous conversations, shown above
+  /// the current session's history as one continuous read. Keyed by session id.
+  Map<String, List<CompanionLogEntry>>? _priorLogCache;
+
+  /// Prior-session history reads in flight; see [_priorEntries].
+  Set<String>? _priorLogLoads;
+
   /// What she's doing in her corner (the stage's word for it).
   String _home = 'idle';
   String? _baselineUser;
@@ -2816,12 +2823,104 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     return lines;
   }
 
+  /// (fork) Her previous conversations' entries, oldest chain end first, so
+  /// the log reads as one continuous history above the current session.
+  /// Loads lazily from the engine's history (same window as loadOlder); a
+  /// failed or empty read just ends the chain there.
+  List<CompanionLogEntry> _priorEntries(String id) {
+    final binding = ref.read(companionSessionsProvider.notifier).ofCharacter(ref.read(activeHostProvider), _characterSourceKey);
+    final chain = binding?.priorSessionIds ?? const <String>[];
+    if (chain.isEmpty) return const [];
+    final cache = _priorLogCache;
+    if (cache == null) return const [];
+    return [
+      // Cache-only during build: the network read starts from [_loadOlderLog]
+      // (scroll-driven), never while laying the log out.
+      for (final priorId in chain.reversed)
+        ...?cache[priorId],
+    ];
+  }
+
+  /// Whether any prior conversation in the chain is not loaded yet.
+  bool _hasUnloadedPrior() {
+    final binding = ref.read(companionSessionsProvider.notifier).ofCharacter(ref.read(activeHostProvider), _characterSourceKey);
+    final chain = binding?.priorSessionIds ?? const <String>[];
+    final cache = _priorLogCache;
+    return chain.any((priorId) => cache?.containsKey(priorId) != true);
+  }
+
+  void _loadPriorEntries(String priorId) {
+    if (_priorLogLoads?.contains(priorId) ?? false) return;
+    final conn = ref.read(activeConnectionProvider).value;
+    if (conn == null) return;
+    (_priorLogLoads ??= {}).add(priorId);
+    // The tail page (no beforeSeq; throughSeq anchored at a fresh follow of
+    // the replaced session) is the most recent window of that conversation —
+    // exactly what continues above her current one. A missing conversation
+    // (archived away on the host) ends the chain without touching anything.
+    // Bounded: a host that never answers (or a test double without this
+    // endpoint) ends the chain here instead of leaving a pending read.
+    final Future<HistoryPage> read = conn.client
+        .projections(priorId)
+        .then((probed) => probed?.asOfSeq ?? -1)
+        .then((newestSeq) async => newestSeq < 0
+            ? const HistoryPage(const [], false)
+            : await conn.client.history(
+                priorId,
+                throughSeq: newestSeq,
+                maxMessages: 500,
+                turnWindow: const TurnWindow(50, 2),
+              ))
+        .timeout(const Duration(seconds: 8));
+    read
+        .then((page) {
+          _priorLogCache ??= {};
+          final entries = <CompanionLogEntry?>[
+            for (final event in page.events)
+              switch (event) {
+                UserMessageEvent() => CompanionLogEntry.you(event.message.text, at: event.time),
+                AssistantMessageEvent() => CompanionLogEntry.her(event.message.text, at: event.time),
+                _ => null,
+              },
+          ];
+          _priorLogCache![priorId] = [
+            for (final entry in entries)
+              if (entry != null) entry,
+          ];
+          if (mounted) setState(() {});
+        })
+        .catchError((Object _) {
+          // A missing conversation, an unanswered host, or the bound's timeout:
+          // the chain ends here; the current session's log is untouched.
+        })
+        .whenComplete(() => _priorLogLoads?.remove(priorId));
+  }
+
+  /// The log's older-pages entry point: the session's own history first,
+  /// then the prior conversations' (the entries already show above).
+  Future<void> _loadOlderLog(String id) async {
+    final chatValue = ref.read(chatProvider(id));
+    if (chatValue.hasMoreHistory) return ref.read(chatProvider(id).notifier).loadOlder();
+    final binding = ref.read(companionSessionsProvider.notifier).ofCharacter(ref.read(activeHostProvider), _characterSourceKey);
+    final chain = binding?.priorSessionIds ?? const <String>[];
+    if (chain.isEmpty) return;
+    final cache = _priorLogCache ??= {};
+    final missing = chain.where((priorId) => !cache.containsKey(priorId)).toList();
+    for (final priorId in missing) {
+      _loadPriorEntries(priorId);
+      return; // One at a time: the next scroll (or notify) asks for the next.
+    }
+  }
+
   Widget _log(String name, {required double bottomInset}) {
     final id = _sessionId;
     final layout = _logFull ? CompanionLogLayout.full : CompanionLogLayout.half;
     if (!_phoneLog && !_light && id != null) {
       final chat = ref.watch(chatProvider(id));
       final controller = ref.read(chatProvider(id).notifier);
+      // (fork) Her previous conversations continue above this session's own
+      // history once it is exhausted — one continuous read, nothing deleted.
+      final prior = _priorEntries(id);
       late final replies = {
         for (final item in chat.items)
           if (item is AssistantChatItem) item.id: item,
@@ -2833,22 +2932,32 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
           show: _showPreview,
           child: CompanionLog(
             key: ValueKey('log-host:$id'),
-            entries: companionLogFromChat(
-              chat.items,
-              emotions: _moves.emotionLabels,
-              actions: _moves.actionLabels,
-              phoneScreenLines: _screenLines(id),
-              hostScreenLineIds: {
-                for (final event in controller.events.whereType<AssistantMessageEvent>())
-                  if (event.message.id.startsWith(companionScreenLinePrefix)) event.message.id,
-              },
-              artifacts: ref.watch(sessionArtifactsProvider(id)),
-              olderToCome: chat.hasMoreHistory,
-            ),
+            entries: [
+              ...prior,
+              ...companionLogFromChat(
+                chat.items,
+                emotions: _moves.emotionLabels,
+                actions: _moves.actionLabels,
+                phoneScreenLines: _screenLines(id),
+                hostScreenLineIds: {
+                  for (final event in controller.events.whereType<AssistantMessageEvent>())
+                    if (event.message.id.startsWith(companionScreenLinePrefix)) event.message.id,
+                },
+                artifacts: ref.watch(sessionArtifactsProvider(id)),
+              ),
+            ],
+            // More to fetch while either this session's history or a prior
+            // conversation of hers is still unread (see CompanionLog.start).
             name: name,
             onClose: _closeLog,
             onOpenChat: _openFullChat,
-            onLoadOlder: chat.hasMoreHistory ? controller.loadOlder : null,
+            // Her previous conversations load only after this session's own
+            // history is on screen (something was said, and its top is
+            // reached): an empty new room does not prefetch the chain, so a
+            // fresh conversation starts quiet and scrolls into the old one.
+            onLoadOlder: chat.hasMoreHistory || (chat.items.isNotEmpty && _hasUnloadedPrior())
+                ? () => _loadOlderLog(id)
+                : null,
             loadingOlder: chat.loadingOlder,
             history: chat.items.length,
             layout: layout,

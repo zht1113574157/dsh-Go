@@ -33,6 +33,7 @@ class CompanionBinding {
     this.memoryArchiveId,
     this.memoryControlRevision,
     this.phoneScreenAfterSeq = 0,
+    this.priorSessionIds = const [],
   });
 
   factory CompanionBinding.fromJson(Map<String, Object?> json) => CompanionBinding(
@@ -43,9 +44,17 @@ class CompanionBinding {
     memoryArchiveId: json['memoryArchiveId'] as String?,
     memoryControlRevision: json['memoryControlRevision'] as int?,
     phoneScreenAfterSeq: json['phoneScreenAfterSeq'] as int? ?? 0,
+    priorSessionIds: (json['priorSessionIds'] as List<Object?>? ?? const []).cast<String>(),
   );
 
   final String sessionId;
+
+  /// (fork) Her immediately previous conversations on this host, newest
+  /// first: a replacement (手动清空/重新认识/engine-restart rebuild) archives
+  /// the old one, and its id is prepended here so her room's log can show the
+  /// old messages above the new session's history as one continuous read —
+  /// scrolling up just goes on, instead of the record feeling deleted.
+  final List<String> priorSessionIds;
 
   /// This session has not yet been confirmed to use the full companion preset.
   final bool inlinePersona;
@@ -70,6 +79,7 @@ class CompanionBinding {
     if (memoryArchiveId != null) 'memoryArchiveId': memoryArchiveId,
     if (memoryControlRevision != null) 'memoryControlRevision': memoryControlRevision,
     if (phoneScreenAfterSeq != 0) 'phoneScreenAfterSeq': phoneScreenAfterSeq,
+    if (priorSessionIds.isNotEmpty) 'priorSessionIds': priorSessionIds,
   };
 }
 
@@ -329,6 +339,11 @@ class CompanionSessions extends Notifier<Map<String, CompanionBinding>> {
         memoryArchiveId: memoryArchiveId,
         memoryControlRevision: memoryControlRevision,
         phoneScreenAfterSeq: screenAfterSeq,
+        // (fork) The conversation replaced by this new one stays readable
+        // above the new session's history in her room.
+        priorSessionIds: existing == null || gone
+            ? const []
+            : [existing.sessionId, ...existing.priorSessionIds],
       );
       final CompanionBinding savedBinding;
       try {
