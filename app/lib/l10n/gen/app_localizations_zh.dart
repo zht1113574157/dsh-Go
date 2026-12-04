@@ -5646,6 +5646,24 @@ class L10nZh extends L10n {
   String get companionModeFullHint => '主机上的 DSH 引擎，带工具和手机操控';
 
   @override
+  String get companionModelTitle => '她的模型';
+
+  @override
+  String get companionModelFullHint => '她这个会话的模型，看屏吐槽和整理记忆也跟着用';
+
+  @override
+  String get companionModelFlash => 'DeepSeek Flash';
+
+  @override
+  String get companionModelFlashHint => '快，也省';
+
+  @override
+  String get companionModelPro => 'DeepSeek V4 Pro';
+
+  @override
+  String get companionModelProHint => '更聪明，慢一些、贵一些';
+
+  @override
   String get companionLightNoKey => '轻量模式要用 DeepSeek API Key，在设置里填上就能和我聊啦。';
 
   @override
@@ -7381,7 +7399,10 @@ class L10nZh extends L10n {
   String get companionScreen => '陪你看屏幕';
 
   @override
-  String get companionScreenHint => '陪你一起看屏幕，瞅见有意思的就搭句话；截图和文字都不会存。';
+  String get companionScreenHint => '她跟着你看屏幕，看到有意思的就搭句话。截图和屏幕原文不保存。';
+
+  @override
+  String get companionScreenSwitch => '让她陪你看';
 
   @override
   String get companionScreenNeedsAccess => '要先打开手机操控的无障碍，或者允许她录屏';
@@ -7390,10 +7411,38 @@ class L10nZh extends L10n {
   String get companionScreenAllowProjection => '允许录屏';
 
   @override
-  String get companionScreenVision => '允许发送屏幕图片';
+  String get companionScreenOpenAccessibility => '打开无障碍（推荐）';
 
   @override
-  String get companionScreenVisionHint => '发图前先用本机 OCR 做隐私检查，所以得开着它。图片最长边 512 px，不保存。';
+  String get companionScreenOpenAccessibilityHint => '读得更准，也能看画面';
+
+  @override
+  String companionScreenMuted(String time) {
+    return '她先安静到 $time';
+  }
+
+  @override
+  String get companionScreenUnmute => '现在恢复';
+
+  @override
+  String get companionScreenStatusOff => '关着';
+
+  @override
+  String companionScreenStatusWatching(String frequency) {
+    return '在看 · $frequency';
+  }
+
+  @override
+  String get companionScreenStatusBlind => '看不到屏幕，点开授权';
+
+  @override
+  String get companionScreenStatusAway => '要先打开「她一直在」';
+
+  @override
+  String get companionScreenVision => '也看画面';
+
+  @override
+  String get companionScreenVisionHint => '不只读文字，也把画面连同最近几句聊天发给能看图的模型，好让她接得上话。发出前先在本机做隐私检查，图片不保存。';
 
   @override
   String get companionScreenVisionTextOnly => '当前方式只能读文字；要看图得开无障碍截图和本机 OCR。';
@@ -7447,20 +7496,33 @@ class L10nZh extends L10n {
   String get companionScreenLive => '实时';
 
   @override
-  String get companionScreenLiveHint => '一直跟着看，一分钟里能说上好几句';
+  String get companionScreenLiveHint => '一直跟着看，一分钟能说好几句，花费也最多';
 
   @override
-  String get companionScreenPerHour => '每小时最多搭话';
+  String get companionScreenPerHour => '每小时最多说几句';
 
   @override
   String get companionScreenPerHourNone => '不限';
 
   @override
+  String companionScreenPerHourCount(int count) {
+    return '$count 句';
+  }
+
+  @override
   String get companionScreenUsageAccess => '让她知道你在用哪个 App';
+
+  @override
+  String get companionScreenUsageAccessHint => '录屏方式要靠它知道你在用哪个 App';
 
   @override
   String companionScreenCost(String amount) {
     return '今天大概花了 ¥$amount';
+  }
+
+  @override
+  String companionScreenCostAtLeast(String amount) {
+    return '今天至少花了 ¥$amount';
   }
 
   @override
@@ -7625,6 +7687,33 @@ class L10nZh extends L10n {
   String companionRosterRemoveConfirm(String name) {
     return '把「$name」从这台手机上移除？她的文件会删掉，记忆和提醒还在。';
   }
+
+  @override
+  String get companionMemoryPaused => '她现在没法自己记下新的事';
+
+  @override
+  String get companionMemoryPausedKey => '轻量模式要先在手机上填好模型的 key';
+
+  @override
+  String get companionMemoryPausedModel => '她的会话还没选好模型';
+
+  @override
+  String get companionMemoryPausedTools => '这个模型用不了记忆工具，换一个试试';
+
+  @override
+  String get companionMemoryPausedHost => '连不上主机；连上以后，下次聊天时她会接着记';
+
+  @override
+  String get companionFloatSetup => '去小屋把她安顿好';
+
+  @override
+  String get companionFloatNotReady => '她还没准备好，去小屋看看';
+
+  @override
+  String get companionFloatCheckTurn => '没接上，去小屋看看这一轮';
+
+  @override
+  String get companionFloatFailed => '这一轮没说完，去小屋看看到哪了';
 
   @override
   String get automaticDiagnosticsRecover => '恢复本地记录';
@@ -10245,7 +10334,10 @@ class L10nZh extends L10n {
   String get feelSounds => '界面音效';
 
   @override
-  String get feelSoundsHint => '发送、回复完成或停下、等你确认、提问、出错、拨开关、长按、语音开关和切换模式时的提示音；手机静音时不响';
+  String get feelSoundsHint => '发送、回复完成或停下、等你确认、提问、出错、拨开关、长按、语音开关和切换模式时的提示音；跟随媒体音量，在 App 里按音量键就能调，手机静音或振动时不响';
+
+  @override
+  String get feelSoundsHintIos => '发送、回复完成或停下、等你确认、提问、出错、拨开关、长按、语音开关和切换模式时的提示音；跟随铃声音量，静音模式下不响';
 
   @override
   String get feelLaunchSound => '启动音';
@@ -10257,7 +10349,7 @@ class L10nZh extends L10n {
   String get searchKwFeelHaptics => '震动,振动,触感,触觉,马达,线性马达,haptic';
 
   @override
-  String get searchKwFeelSounds => '声音,音效,提示音,完成提示,静音,sound';
+  String get searchKwFeelSounds => '声音,音效,提示音,完成提示,静音,音量,媒体音量,铃声,sound';
 
   @override
   String get searchKwFeelLaunchSound => '启动音,开机音,启动音效,启动动画,开屏,launch sound';

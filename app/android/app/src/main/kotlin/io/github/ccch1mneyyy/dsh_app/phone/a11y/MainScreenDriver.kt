@@ -26,6 +26,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
 import io.github.ccch1mneyyy.dsh_app.phone.ActionDeadline
 import io.github.ccch1mneyyy.dsh_app.phone.ActionResult
 import io.github.ccch1mneyyy.dsh_app.phone.Either
@@ -39,6 +40,7 @@ import io.github.ccch1mneyyy.dsh_app.phone.CollectRejection
 import io.github.ccch1mneyyy.dsh_app.phone.CollectResult
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneAction
+import io.github.ccch1mneyyy.dsh_app.phone.PendingSearchSubmit
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneDriver
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneUnlocks
@@ -50,8 +52,12 @@ import io.github.ccch1mneyyy.dsh_app.phone.TargetInfo
 import io.github.ccch1mneyyy.dsh_app.phone.VisualScope
 import io.github.ccch1mneyyy.dsh_app.phone.VisualTarget
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.ConditionCheck
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.DispatchTargetAdmission
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.LocalDismissCandidates
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.PlanOutcome
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.PlanSelector
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.PhoneSelector
+import io.github.ccch1mneyyy.dsh_app.phone.runtime.SelectorResolution
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDispatch
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDriverResult
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.RuntimeDriverWait
@@ -112,7 +118,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         val appLabel: String?,
         val protectedPage: Boolean,
         val ownApp: Boolean,
-        /** The front window hides its content from us (data-sensitive page): reported as secure. */
+        /** The front window hides its content from accessibility (data-sensitive page). */
         val hidden: Boolean,
         /** The window is there but nothing under it was readable (filtered subtree, page still drawing). */
         val unreadable: Boolean,
@@ -123,7 +129,9 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         val readPackages: Set<String>,
         val runtimeKeys: List<String>,
         val runtimeComplete: Boolean,
+        val targetComplete: Boolean,
         val treeNodeVisits: Long,
+        val coordinateElements: List<ScreenElement>,
     ) {
         var focus: FocusObservation? = null
         @Volatile var ocrScreen: FormattedScreen? = null
@@ -179,23 +187,35 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
 
     override fun coordinateTarget(action: PhoneAction.TapXY): VisualTarget? = synchronized(lock) {
         val snap = latest ?: return null
-        if (snap.id != action.screenId || action.gesture != PhoneAction.CoordinateGesture.TAP ||
+        if (snap.id != action.screenId ||
             !visual.imageAccepted(snap.id) || !coordinateEpochCurrent(snap) || !availability().ok) return null
         val image = snap.image ?: return null
         if (!image.isFresh(SystemClock.uptimeMillis())) return null
-        val scope = visual.scope(snap.id) ?: return null
         val point = image.geometry.toScreen(action.x, action.y) ?: return null
-        val node = snap.visualEvidence?.target(point.first, point.second) ?: return null
-        VisualTarget(scope, TargetInfo(snap.id, 0, "按钮", ScreenFormat.clip(ScreenMask.mask(node.text?.takeIf { it.isNotBlank() }
-            ?: node.description.orEmpty()), 160), scope.packageName, snap.appLabel,
-            isPassword = false, isSecretField = false, isEditable = false, viewId = node.viewId))
+        val unreadable = snap.unreadable || snap.coordinateElements.isEmpty()
+        val pkg = snap.observation.packageAt(point.first, point.second)
+        mainCoordinateSafetyTarget(snap.id, snap.coordinateElements, point.first, point.second, snap.ocrScreen)?.let {
+            return VisualTarget(null, it.copy(packageName = pkg, appLabel = label(pkg)), unreadable = unreadable)
+        }
+        if (action.gesture == PhoneAction.CoordinateGesture.TAP) {
+            val scope = visual.scope(snap.id)
+            val node = snap.visualEvidence?.target(point.first, point.second)
+            if (scope != null && node != null) return VisualTarget(scope, TargetInfo(snap.id, 0, "按钮",
+                ScreenFormat.clip(ScreenMask.mask(node.text?.takeIf { it.isNotBlank() }
+                    ?: node.description.orEmpty()), 160), scope.packageName, snap.appLabel,
+                isPassword = false, isSecretField = false, isEditable = false, viewId = node.viewId), unreadable = unreadable)
+        }
+        // A point's app comes from its own captured window, including a usable empty canvas.
+        // Null is an explicit unknown app; Core must not replace it with the foreground app.
+        VisualTarget(null, TargetInfo(snap.id, 0, "坐标", "", pkg, label(pkg),
+            isPassword = false, isSecretField = false, isEditable = false), unreadable = unreadable) // l10n:keep native role
     }
 
     override fun runtimeFrame(screenId: String): RuntimeFrame? {
         val snap = latest ?: return null
         if (!published() || snap.id != screenId) return null
         return RuntimeFrame(toSnapshot(snap), snap.ocrConditionScreen ?: snap.ocrScreen ?: snap.screen, snap.runtimeKeys, snap.runtimeComplete,
-            snap.observation.hasSecretFields, snap.treeNodeVisits)
+            snap.observation.hasSecretFields, snap.treeNodeVisits, targetComplete = snap.targetComplete)
     }
 
     override fun runtimeBaseline(): RuntimeFrame? = synchronized(lock) {
@@ -294,12 +314,13 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                 else -> {
                     val window = if (cap.windows.size == 1) cap.windows[0] else null
                     val secrets = secretFieldBounds(cap.windows)
-                    val capturedTransitions = visual.transitions()
                     val shot = shooter.shoot(window, cap.screen, snap.screen.elements, secrets, minOf(left - 300, 3_000),
                         image = publicImage,
                         readLocalText = readLocal,
                         localTextPrivacyAllowed = ocrAllowed(cap, snap, generation),
-                        localTextCancelled = { !ocrAllowed(cap, snap, generation) || localOcr.enabledEpoch() != epoch })
+                        localTextCancelled = { !ocrAllowed(cap, snap, generation) || localOcr.enabledEpoch() != epoch },
+                        readableTree = snap.observation.readableTree)
+                    val completedTransitions = visual.transitions()
                     localText = when {
                         snap.screen.poorTree && epoch == null -> shooter.localTextWithoutFrame()
                         snap.screen.poorTree && !readLocal -> LocalOcrResult.Unavailable(LocalOcrResult.Reason.PRIVACY_UNVERIFIED)
@@ -310,14 +331,14 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                     val decoded = if (snap.screen.poorTree) shot.visualText() else null
                     if (current && SystemClock.uptimeMillis() < start + OBSERVE_MS &&
                         epoch == localOcr.enabledEpoch() && ocrAllowed(cap, snap, generation)) formatted = decoded
-                    val privateText = decoded?.sensitiveText == true
                     secure = shot.secure
                     if (secure) visual.observed(null, null)
-                    if (shot.bytes != null && !privateText &&
-                        visual.candidate(snap.id, capturedTransitions)) {
+                    val candidate = if (shot.observation != null && (shot.bytes != null || formatted?.hasPoints == true))
+                        imageCandidate(snap, cap, shot, completedTransitions, start + OBSERVE_MS) else null
+                    if (shot.bytes != null && candidate != null) {
                         bytes = shot.bytes
                         mime = shot.mime
-                        imageReadPackages = ImageReadSources.knownPackages(cap, shot, ownPackage)
+                        imageReadPackages = candidate
                         snap.ocrOnlyEpoch = null
                         snap.image = shot.observation
                         // l10n:keep agent screen result
@@ -325,11 +346,11 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                         // l10n:keep agent screen result
                         shot.takenAtMillis?.let { text.append("\n截图时间：${shotClock.format(Date(it))}（系统截图时间戳，设备时钟）。") }
                     // l10n:keep agent screen result
-                    } else if (formatted?.hasPoints == true && !privateText && shot.observation != null &&
-                        visual.candidate(snap.id, capturedTransitions)) {
+                    } else if (formatted?.hasPoints == true && candidate != null) {
                         snap.image = shot.observation
                         snap.ocrOnlyEpoch = epoch
-                    } else if (publicImage && !privateText) text.append("\n提示：${shot.error ?: "截图失败"}。")
+                    } else if (publicImage) text.append("\n提示：${shot.error ?: if (shot.bytes != null)
+                        "截图期间窗口已变化，这次没有附截图，请重新读屏" else "截图失败"}。") // l10n:keep agent screenshot result
                     if (snap.image != null && window != null) {
                         formatted = formatted?.numbered((snap.screen.elements.maxOfOrNull { it.id } ?: 0) + 1,
                             window.id, snap.packageName, ocrNativeTargets(snap))
@@ -343,10 +364,9 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             }
         }
         if (snap.screen.poorTree) text.append("\n").append(formatted?.text ?: LocalOcrBoundary.message(localText))
-        if (secure) clearFocusCandidate()
-        return ScreenSnapshot(snap.id, text.toString(), snap.appLabel, snap.packageName, secure || snap.hidden, snap.screen.poorTree, bytes, mime,
-            readPackages = snap.readPackages, focus = snap.focus.takeUnless { secure },
-            imageReadPackages = imageReadPackages)
+        return ScreenSnapshot(snap.id, text.toString(), snap.appLabel, snap.packageName, secure, snap.screen.poorTree, bytes, mime,
+            readPackages = snap.readPackages, focus = snap.focus,
+            imageReadPackages = imageReadPackages, hidden = snap.hidden)
     }
 
     private fun ocrAllowed(cap: Capture, snap: Snapshot, gen: Long): Boolean =
@@ -754,19 +774,47 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         }
     }
 
-    override fun target(screenId: String, elementId: Int): TargetInfo? = synchronized(lock) {
-        val snap = latest ?: return null
-        if (snap.id != screenId) return null
-        val el = (snap.ocrScreen ?: snap.screen).element(elementId) ?: return null
-        if (!availability().ok) return null
+    override fun target(screenId: String, elementId: Int): TargetInfo? =
+        (resolveTarget(screenId, elementId) as? Either.Right)?.value
+
+    override fun resolveTarget(screenId: String, elementId: Int): Either<ActionResult, TargetInfo> = synchronized(lock) {
+        fun stale() = Either.Left(ActionResult(false, "", staleSnapshot = true))
+        val snap = latest ?: return stale()
+        if (snap.id != screenId) return stale()
+        val el = (snap.ocrScreen ?: snap.screen).element(elementId) ?: return stale()
+        if (!availability().ok) return stale()
         if (el.coordinate != null) {
             if (!visual.imageAccepted(snap.id) || !coordinateEpochCurrent(snap) ||
-                snap.image?.isFresh(SystemClock.uptimeMillis()) != true) return null
-            return info(screenId, el)
+                snap.image?.isFresh(SystemClock.uptimeMillis()) != true) return stale()
+            return Either.Right(info(screenId, el))
         }
         val cap = capture()
-        try { if (locate(cap, el) == null) return null } finally { cap.recycle() }
-        info(screenId, el)
+        try {
+            when (val matched = selectTarget(cap, el)) {
+                is DispatchTargetMatch.Result.Found -> {
+                    val target = info(screenId, matched.target.element).copy(elementId = elementId)
+                    val node = cap.native(matched.target.indexed.ref)
+                    Either.Right(if (target.isEditable && node != null)
+                        target.copy(isSearchField = isSearchInput(node, target.packageName)) else target)
+                }
+                else -> Either.Left(ActionResult(false, DispatchTargetMatch.refusal(matched, el.label.ifEmpty { el.role }),
+                    toSnapshot(publish(cap, false)), targetMatchRefused = true,
+                    targetMatchAmbiguous = matched is DispatchTargetMatch.Result.Ambiguous,
+                    targetMatchCandidates = (matched as? DispatchTargetMatch.Result.Ambiguous)?.candidates.orEmpty()))
+            }
+        } finally { cap.recycle() }
+    }
+
+    /** Uses the already captured/refreshed node and the existing same-editor IME observation. */
+    private fun isSearchInput(node: AccessibilityNodeInfo, packageName: String?): Boolean {
+        val editor = if (node.isFocused) service.focusInputObservation.editorFor(packageName,
+            node.viewIdResourceName, node.windowId) { pkg, field ->
+            try { service.packageManager.getResourcesForApplication(pkg).getResourceName(field) }
+            catch (_: Exception) { null }
+        } else null
+        val imeSearch = editor != null &&
+            editor.imeOptions and EditorInfo.IME_MASK_ACTION == EditorInfo.IME_ACTION_SEARCH
+        return NativeSearchInput.matches(node, imeSearch)
     }
 
     /** [el] as the core and the gate see it. */
@@ -829,7 +877,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                 is PhoneAction.Tap -> tap(action, gen, allowed, actionSourcesAllowed, deadline)
                 is PhoneAction.Type -> type(action, gen, allowed, deadline)
                 is PhoneAction.Scroll -> scroll(action, gen, allowed, actionSourcesAllowed, deadline)
-                is PhoneAction.TapXY -> tapXY(action, gen, allowed, coordinateAdmission, deadline)
+                is PhoneAction.TapXY -> tapXY(action, gen, allowed, actionSourcesAllowed, coordinateAdmission, deadline)
             }
         }
     }
@@ -1055,9 +1103,50 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     // ---- actions ----------------------------------------------------------------------------------
 
     private class Resolved(val snap: Snapshot, val el: ScreenElement, val cap: Capture, val node: AccessibilityNodeInfo, val found: IndexedElement)
+    private class SelectedTarget(val element: ScreenElement, val indexed: IndexedElement, val recordable: Boolean? = null,
+                                 val resolved: PlanSelector.Literal? = null, val resolvedRecordable: Boolean? = null,
+                                 val readPackages: Set<String> = emptySet())
+
+    /** Literal actions use the real selector grammar on this capture; numbered actions retain identity. */
+    private fun selectTarget(cap: Capture, previous: ScreenElement, scrollToList: Boolean = false): DispatchTargetMatch.Result<SelectedTarget> {
+        val indexed = ScreenFormat.index(cap.windows)
+        val literal = runtimeWaits.current()?.request?.dispatchSelector
+        if (literal != null) {
+            val frame = runtimeCapture(cap, observation(cap))
+            val current = frame.formatted
+            val complete = frame.complete && frame.targetComplete && current.hidden == 0
+            return when (val found = PhoneSelector.resolve(literal, current, complete = complete)) {
+                SelectorResolution.NotFound -> DispatchTargetMatch.Result.Missing
+                is SelectorResolution.Ambiguous -> DispatchTargetMatch.Result.Ambiguous(found.candidates.size,
+                    found.candidates, incomplete = !complete)
+                is SelectorResolution.Found -> {
+                    val selected = if (scrollToList && found.element.kind != ElementKind.LIST)
+                        found.element.listId?.let(current::element) ?: found.element else found.element
+                    val hit = indexed.singleOrNull { it.ref == selected.ref && it.windowId == selected.windowId }
+                    if (hit == null) DispatchTargetMatch.Result.Missing
+                    else {
+                        val bound = PhoneSelector.resolve(PlanSelector.Id(frame.snapshot.id, found.element.id),
+                            current, frame.snapshot.id) as SelectorResolution.Found
+                        DispatchTargetMatch.Result.Found(SelectedTarget(selected, hit, found.recordable,
+                            bound.resolved, bound.recordable, frame.snapshot.readPackages + listOfNotNull(frame.snapshot.packageName)))
+                    }
+                }
+            }
+        }
+        return when (val matched = DispatchTargetMatch.resolve(previous.dispatchIdentity, previous.bounds, indexed,
+            previousMatchCount = previous.dispatchIdentityCount,
+            previousComplete = previous.dispatchCaptureComplete, currentComplete = cap.targetComplete && runtimeComplete(cap),
+            identity = { it.element.dispatchIdentity }, bounds = { it.bounds }, exact = { it.fingerprint == previous.fingerprint })) {
+            is DispatchTargetMatch.Result.Found -> DispatchTargetMatch.Result.Found(
+                SelectedTarget(matched.target.element, matched.target))
+            is DispatchTargetMatch.Result.Ambiguous -> matched
+            is DispatchTargetMatch.Result.Replaced -> DispatchTargetMatch.Result.Replaced(matched.label)
+            DispatchTargetMatch.Result.Missing -> DispatchTargetMatch.Result.Missing
+        }
+    }
 
     /** The element of the latest snapshot, re-verified against a fresh capture; or the refusal. */
-    private fun resolve(screenId: String, elementId: Int, typedNavigation: Boolean = false): Any {
+    private fun resolve(screenId: String, elementId: Int, typedNavigation: Boolean = false, scrollToList: Boolean = false): Any {
         val snap = latest
         if (snap == null || snap.id != screenId) {
             val now = observeQuiet()
@@ -1070,29 +1159,58 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         val el = snap.screen.element(elementId)
             // l10n:keep agent screen result
             ?: return ActionResult(false, "屏幕 $screenId 里没有编号 $elementId（共 ${snap.screen.elements.size} 项）。")
-        val cap = capture(typed = typedNavigation && el.packageName == MarkorNavigation.PACKAGE)
-        val hit = locate(cap, el)
-        val node = hit?.let { cap.native(it.ref) }
-        val localChanged = runtimeWaits.current()?.request?.localDismissAction == true &&
-            LocalDismissCandidates.find(runtimeCapture(cap, observation(cap)))?.fingerprint != el.fingerprint
-        if (hit == null || node == null || localChanged) {
-            val now = try { publish(cap, false).let { toSnapshot(it) } } finally { cap.recycle() }
-            // l10n:keep agent screen result
-            return ActionResult(false, "目标 [$elementId]「${short(el.label.ifEmpty { el.role })}」变了，没有执行；看新屏幕再选。", now)
+        while (true) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            val request = runtimeWaits.current()?.request
+            if (request?.remainingMs()?.let { it <= 0 } == true)
+                return ActionResult(false, ACTION_DEADLINE, deadlineReached = true)
+            val cap = capture(typed = typedNavigation && el.packageName == MarkorNavigation.PACKAGE)
+            val matched = selectTarget(cap, el, scrollToList)
+            val chosen = (matched as? DispatchTargetMatch.Result.Found)?.target
+            val hit = chosen?.indexed
+            val node = hit?.let { cap.native(it.ref) }
+            val localChanged = request?.localDismissAction == true &&
+                LocalDismissCandidates.find(runtimeCapture(cap, observation(cap)))?.fingerprint != el.fingerprint
+            if (hit == null || node == null || localChanged) {
+                val now = try { publish(cap, false).let { toSnapshot(it) } } finally { cap.recycle() }
+                val failure = matched.takeUnless { it is DispatchTargetMatch.Result.Found } ?: DispatchTargetMatch.Result.Missing
+                return ActionResult(false, DispatchTargetMatch.refusal(failure, el.label.ifEmpty { el.role }), now, targetMatchRefused = true,
+                    targetMatchAmbiguous = failure is DispatchTargetMatch.Result.Ambiguous,
+                    targetMatchCandidates = (failure as? DispatchTargetMatch.Result.Ambiguous)?.candidates.orEmpty())
+            }
+            val actual = info(screenId, chosen.element).copy(
+                isSearchField = chosen.element.editable && isSearchInput(node, chosen.element.packageName),
+                selectorRecordable = chosen.recordable,
+                selectorResolved = chosen.resolved, selectorResolvedRecordable = chosen.resolvedRecordable,
+                selectorReadPackages = chosen.readPackages)
+            val admission = try { request?.onDispatchTarget?.invoke(actual) }
+                catch (error: Throwable) { cap.recycle(); throw error }
+            when (admission) {
+                DispatchTargetAdmission.RECHECK -> { cap.recycle(); continue }
+                DispatchTargetAdmission.REFUSE -> {
+                    val now = try { toSnapshot(publish(cap, false)) } finally { cap.recycle() }
+                    return ActionResult(false, "当前目标未获得执行授权，没有执行。", now) // l10n:keep
+                }
+                else -> {
+                    try { request?.onDispatchTargetObserved?.invoke(actual) }
+                    catch (error: Throwable) { cap.recycle(); throw error }
+                    return Resolved(snap, chosen.element, cap, node, hit)
+                }
+            }
         }
-        return Resolved(snap, el, cap, node, hit)
     }
 
-    private fun refuseWrite(r: Resolved): ActionResult? {
+    private fun refuseWrite(r: Resolved, nativeSecret: Boolean = false): ActionResult? {
         refuseRuntimeSensitive(r.cap)?.let { return it }
         val lifted = lifted
         return when {
             // l10n:keep agent screen result
-            (r.el.packageName == ownPackage || r.snap.ownApp) && !lifted.ownApp -> ActionResult(false, "这是 DSH 自己的界面，不操作。")
+            (r.el.packageName == ownPackage || r.cap.ownAppInFront) && !lifted.ownApp -> ActionResult(false, "这是 DSH 自己的界面，不操作。")
             // l10n:keep agent screen result
-            r.snap.protectedPage && !lifted.systemPages -> ActionResult(false, "这是系统权限 / 安全相关页面，DSH 不在这里点击或输入。需要的话请用 handoff 交给用户。")
+            ProtectedPages.isProtected(r.cap.packageName, r.cap.windows.mapNotNull { it.title } +
+                ProtectedPages.titleTexts(r.cap.windows.firstOrNull()?.root, r.cap.screen.height)) && !lifted.systemPages -> ActionResult(false, "这是系统权限 / 安全相关页面，DSH 不在这里点击或输入。需要的话请用 handoff 交给用户。")
             // l10n:keep agent screen result
-            (r.el.password || r.el.secret) && !lifted.secretFields -> ActionResult(false, "这是密码 / 验证码一类的输入框，DSH 不替用户点或填。请用 handoff 让用户自己来。")
+            (r.el.password || r.el.secret || nativeSecret) && !lifted.secretFields -> ActionResult(false, "这是密码 / 验证码一类的输入框，DSH 不替用户点或填。请用 handoff 让用户自己来。")
             else -> null
         }
     }
@@ -1102,7 +1220,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         val res = resolve(a.screenId, a.elementId, typedNavigation = !a.long)
         val r = res as? Resolved ?: return res as ActionResult
         try {
-            refuseWrite(r)?.let { return it }
+            refuseWrite(r, nativeSecret = r.node.isPassword || r.node.isEditable && isSecretField(r.node))?.let { return it }
             if (r.el.kind == ElementKind.LIST) {
                 // l10n:keep agent screen result
                 return ActionResult(false, "[${a.elementId}] 是列表本身，不能点。看更多用 scroll，整理全部条目用 collect。")
@@ -1148,57 +1266,166 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     private fun type(a: PhoneAction.Type, gen: Long, allowed: () -> Boolean, deadline: ActionDeadline): ActionResult {
         val res = resolve(a.screenId, a.elementId)
         val r = res as? Resolved ?: return res as ActionResult
+        return try { typeResolved(a, r, gen, allowed, deadline) } finally { r.cap.recycle() }
+    }
+
+    /** Reacquire the original native node. A matching label/id alone cannot move the submission. */
+    private fun submitTarget(snap: Snapshot, original: ScreenElement, witness: AccessibilityNodeInfo,
+                             sameFingerprint: Boolean): Resolved? {
+        val cap = capture()
+        var kept = false
         try {
-            refuseWrite(r)?.let { return it }
-            if (r.el.kind != ElementKind.INPUT || !r.node.isEditable) {
-                // l10n:keep agent screen result
-                return ActionResult(false, "[${a.elementId}]「${short(r.el.label)}」不是输入框：先点它，等输入框出现再输入。")
+            if (unavailable(cap) || cap.packageName != original.packageName ||
+                cap.windows.firstOrNull()?.id != original.windowId) return null
+            val hit = ScreenFormat.index(cap.windows).singleOrNull { indexed ->
+                indexed.kind == ElementKind.INPUT && indexed.windowId == original.windowId &&
+                    cap.native(indexed.ref) == witness
+            } ?: return null
+            val node = cap.native(hit.ref) ?: return null
+            if (!node.refresh() || !node.isEditable || !node.isEnabled || !node.isVisibleToUser ||
+                node.windowId != original.windowId || node.packageName?.toString() != original.packageName ||
+                node.viewIdResourceName != original.viewId) return null
+            val current = ScreenFormat.format(ScreenInput(snap.id, snap.appLabel, cap.packageName,
+                cap.screen.width, cap.screen.height, cap.keyboardShown, cap.windows)).elements
+                .singleOrNull { it.ref == hit.ref } ?: return null
+            if (sameFingerprint && current.fingerprint != original.fingerprint) return null
+            val titles = cap.windows.mapNotNull { it.title } +
+                ProtectedPages.titleTexts(cap.windows.firstOrNull()?.root, cap.screen.height)
+            if (ProtectedPages.isProtected(cap.packageName, titles) && !lifted.systemPages) return null
+            kept = true
+            return Resolved(snap, current, cap, node, hit)
+        } finally { if (!kept) cap.recycle() }
+    }
+
+    private fun submitFocusMatches(r: Resolved): Boolean {
+        if (!r.node.isFocused || !r.node.isEditable || !r.node.isEnabled || !r.node.isVisibleToUser) return false
+        val root = r.cap.windows.firstOrNull()?.root?.let { r.cap.native(it.ref) } ?: return false
+        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        return try { focus == r.node && focus.windowId == r.el.windowId } finally { releaseFocusNode(focus) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pendingSearchSubmit(a: PhoneAction.Type, r: Resolved, gen: Long,
+                                    deadline: ActionDeadline, inputApplied: Boolean): ActionResult {
+        val pending = MainSearchSubmit(a.copy(requiresSearchSubmit = null), r.snap, r.el,
+            AccessibilityNodeInfo.obtain(r.node), r.node.inputType, gen,
+            (actionDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0L), deadline, inputApplied)
+        return ActionResult(false,
+            if (inputApplied) "文字已输入，搜索焦点已变化，等待确认原输入框的提交。" // l10n:keep agent input receipt
+            else "搜索输入状态已变化，等待确认原输入框的输入和提交。", // l10n:keep agent input receipt
+            pendingSearchSubmit = pending)
+    }
+
+    private inner class MainSearchSubmit(
+        private val action: PhoneAction.Type,
+        private val snapshot: Snapshot,
+        private val element: ScreenElement,
+        private val witness: AccessibilityNodeInfo,
+        private val inputType: Int,
+        private val generation: Long,
+        private val remainingBudget: Long,
+        private val deadline: ActionDeadline,
+        override val inputApplied: Boolean,
+    ) : PendingSearchSubmit {
+        private var closed = false
+        private var used = false
+        override val target = info(snapshot.id, element).copy(elementId = action.elementId, isSearchField = false)
+        private fun refused(reason: String, deadlineReached: Boolean = false) = ActionResult(false,
+            (if (inputApplied) "文字已输入，尚未提交。" else "尚未输入或提交。") + reason, // l10n:keep agent input receipt
+            deadlineReached = deadlineReached)
+        override fun close() = synchronized(this) {
+            if (!closed) { closed = true; releaseFocusNode(witness) }
+        }
+        override fun perform(allowed: () -> Boolean): ActionResult = synchronized(this) {
+            if (closed || used) return refused(SUBMIT_CHANGED)
+            used = true
+            synchronized(lock) {
+                if (!allowed() || cancelled(generation) || latest !== snapshot || !availability().ok)
+                    return refused(SUBMIT_CHANGED)
+                // Core's userWait pauses the active budget; the original absolute deadline still applies.
+                actionDeadline = SystemClock.uptimeMillis() + remainingBudget
+                if (remainingBudget <= 0L || !deadline.permits())
+                    return refused(ACTION_DEADLINE, deadlineReached = true)
+                val fresh = submitTarget(snapshot, element, witness, sameFingerprint = true)
+                    ?: return refused(SUBMIT_CHANGED)
+                try {
+                    if (fresh.node.inputType != inputType) return refused(SUBMIT_CHANGED)
+                    typeResolved(action, fresh, generation, allowed, deadline, inputApplied)
+                } finally { fresh.cap.recycle() }
             }
+        }
+    }
+
+    private fun typeResolved(a: PhoneAction.Type, r: Resolved, gen: Long, allowed: () -> Boolean,
+                             deadline: ActionDeadline, inputApplied: Boolean = false): ActionResult {
+        refuseWrite(r, isSecretField(r.node))?.let { return it }
+        if (r.el.kind != ElementKind.INPUT || !r.node.isEditable) {
             // l10n:keep agent screen result
-            if (r.node.isPassword && !lifted.secretFields) return ActionResult(false, "这是密码框，DSH 不代填。请用 handoff 让用户自己输入。")
-            // l10n:keep agent screen result
-            if (a.text.length > 2_000) return ActionResult(false, "一次最多输入 2000 字。")
-            refuseHalted(allowed)?.let { return it }
-            val dispatchObservation = beforeRuntimeDispatch(r.cap, observeDispatch = !a.submit && r.node.isFocused)
-            val before = clock.count
-            if (!actuator.setText(r.node, a.text, deadline) { !cancelled(gen) && allowed() }) {
-                // l10n:keep agent screen result
-                return after(before, r.snap, gen,
-                    "输入未获系统确认，输入、焦点或点击可能已产生部分效果；请先核对新屏幕，不要重复输入。", ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
+            return ActionResult(false, "[${a.elementId}]「${short(r.el.label)}」不是输入框：先点它，等输入框出现再输入。")
+        }
+        // l10n:keep agent screen result
+        if (r.node.isPassword && !lifted.secretFields) return ActionResult(false, "这是密码框，DSH 不代填。请用 handoff 让用户自己输入。")
+        // l10n:keep agent screen result
+        if (a.text.length > 2_000) return ActionResult(false, "一次最多输入 2000 字。")
+        if (a.submit && a.requiresSearchSubmit?.invoke() == true && !isSearchInput(r.node, r.el.packageName))
+            return pendingSearchSubmit(a, r, gen, deadline, inputApplied = false)
+        refuseHalted(allowed)?.let { return it }
+        val inputType = r.node.inputType
+        val dispatchObservation = beforeRuntimeDispatch(r.cap, observeDispatch = !a.submit && r.node.isFocused)
+        val before = clock.count
+        if (inputApplied) {
+            // Retain the existing formatting/event-text rules without replacing this input a second time.
+            if ((r.node.isShowingHintTextCompat() && a.text.isNotEmpty()) ||
+                readBackMatch(readBackText(r.node), a.text, ignoreSpaces = false) == ReadBackMatch.DIFFERENT)
+                return ActionResult(false, SUBMIT_CHANGED)
+            if (!submitFocusMatches(r)) {
+                if (cancelled(gen) || !allowed() || !deadline.permits() ||
+                    !r.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS))
+                    return ActionResult(false, SUBMIT_CHANGED)
             }
-            // Text that will be submitted must keep its spacing; display formatting is still fine.
-            val got = readBack(r.node, a.text, gen, ignoreSpaces = !a.submit)
+        } else if (!actuator.setText(r.node, a.text, deadline) { !cancelled(gen) && allowed() }) {
             // l10n:keep agent screen result
-            val name = short(r.el.label.ifEmpty { "输入框" })
-            val match = readBackMatch(got, a.text, ignoreSpaces = !a.submit)
-            if (match == ReadBackMatch.DIFFERENT || match == ReadBackMatch.UNKNOWN) {
-                return after(before, r.snap, gen, readBackMismatch(got, info(r.snap.id, r.el),
-                    currentSecret = got != null && isSecretField(r.node)), ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
-            }
-            // An empty read-back is "cannot see", not a contradiction: the submit still goes ahead.
-            var message = typedNote(name, match)
-            if (a.submit) {
-                // The read-back can take 1.5 s: a pause in it keeps the text but sends nothing.
-                if (!allowed()) return ActionResult(false, "$message 但本任务已暂停或停止，没有提交。") // l10n:keep agent result
-                val submitted = if (Build.VERSION.SDK_INT < 30 || !r.node.refresh()) false else {
-                    val id = AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
-                    if (r.node.actionList.none { it.id == id }) false else {
-                        if (isSecretField(r.node) && !lifted.secretFields) {
-                            // l10n:keep agent screen result
-                            return after(before, r.snap, gen,
-                                "已输入，但输入框现在属于密码或验证码等敏感字段，未发起键盘提交。请交给用户核对；不要重复输入。", ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
-                        }
-                        if (cancelled(gen) || !allowed() || !deadline.permits()) false else r.node.performAction(id)
-                    }
-                }
-                // l10n:keep agent screen result
-                if (submitted) message += "已提交键盘上的发送 / 搜索操作。"
-                // l10n:keep agent screen result
+            return after(before, r.snap, gen,
+                "输入未获系统确认，输入、焦点或点击可能已产生部分效果；请先核对新屏幕，不要重复输入。", ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
+        }
+        // Text that will be submitted must keep its spacing; display formatting is still fine.
+        val got = readBack(r.node, a.text, gen, ignoreSpaces = !a.submit)
+        val name = short(r.el.label.ifEmpty { "输入框" }) // l10n:keep agent screen result
+        val match = readBackMatch(got, a.text, ignoreSpaces = !a.submit)
+        if (match == ReadBackMatch.DIFFERENT || match == ReadBackMatch.UNKNOWN) {
+            return after(before, r.snap, gen, readBackMismatch(got, info(r.snap.id, r.el),
+                currentSecret = got != null && isSecretField(r.node)), ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
+        }
+        var message = typedNote(name, match)
+        if (a.submit) {
+            if (!allowed() || cancelled(gen)) return ActionResult(false, "$message 但本任务已暂停或停止，没有提交。") // l10n:keep agent result
+            val fresh = submitTarget(r.snap, r.el, r.node, sameFingerprint = false)
+                ?: return ActionResult(false, "$message $SUBMIT_CHANGED")
+            try {
+                refuseWrite(fresh, isSecretField(fresh.node))?.let { return it.copy(message = "$message ${it.message}") }
+                val currentText = readBackText(fresh.node)
+                if ((fresh.node.isShowingHintTextCompat() && a.text.isNotEmpty()) ||
+                    readBackMatch(currentText, a.text, ignoreSpaces = false) == ReadBackMatch.DIFFERENT)
+                    return after(before, r.snap, gen,
+                        readBackMismatch(currentText, info(r.snap.id, fresh.el), currentSecret = isSecretField(fresh.node)),
+                        ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
+                val sameInput = fresh.el.fingerprint == r.el.fingerprint && fresh.node.inputType == inputType &&
+                    submitFocusMatches(fresh)
+                val sameSearch = sameInput && inputType != android.text.InputType.TYPE_NULL &&
+                    focusNodeMatches(fresh.cap, fresh.el, fresh.node) && !isSecretField(fresh.node) &&
+                    isSearchInput(fresh.node, fresh.el.packageName)
+                if (a.requiresSearchSubmit?.invoke() == true && !sameSearch)
+                    return pendingSearchSubmit(a, fresh, gen, deadline, inputApplied = true)
+                val id = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id else -1
+                val submitted = sameInput && id >= 0 && fresh.node.actionList.any { it.id == id } &&
+                    !cancelled(gen) && allowed() && deadline.permits() && fresh.node.performAction(id)
+                if (submitted) message += "已提交键盘上的发送 / 搜索操作。" // l10n:keep agent screen result
                 else return after(before, r.snap, gen,
-                    "$message 但键盘提交未获系统确认；不要重复输入或提交，请先核对新屏幕。", ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
-            }
-            return after(before, r.snap, gen, message, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
-        } finally { r.cap.recycle() }
+                    "$message 但键盘提交未获系统确认；不要重复输入或提交，请先核对新屏幕。", // l10n:keep agent screen result
+                    ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
+            } finally { fresh.cap.recycle() }
+        }
+        return after(before, r.snap, gen, message, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
     }
 
     private fun scroll(a: PhoneAction.Scroll, gen: Long, allowed: () -> Boolean,
@@ -1252,12 +1479,12 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                 return after(before, snap, gen, "已提交${dirWord}滑动屏幕。", scrolled = true, beforeDispatch = current, dispatchDeadline = deadline)
             } finally { cap.recycle() }
         }
-        val res = resolve(a.screenId, targetId)
+        val res = resolve(a.screenId, targetId, scrollToList = true)
         val r = res as? Resolved ?: return res as ActionResult
         try {
             refuseRuntimeSensitive(r.cap)?.let { return it }
             // l10n:keep agent screen result
-            if ((r.el.packageName == ownPackage || r.snap.ownApp) && !lifted.ownApp) return ActionResult(false, "这是 DSH 自己的界面，不操作。")
+            if ((r.el.packageName == ownPackage || r.cap.ownAppInFront) && !lifted.ownApp) return ActionResult(false, "这是 DSH 自己的界面，不操作。")
             // Without a matching node action, scroll uses a screen gesture within these bounds.
             val sources = r.cap.windows.mapNotNull { it.packageName }.toSet()
             refuseHalted { allowed() && actionSourcesAllowed(sources) }?.let { return it }
@@ -1270,7 +1497,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             if (!out.accepted) return after(before, r.snap, gen,
                 "系统未确认${dirWord}滚动完成，无法确认是否到底；可能已有部分效果，不要直接重试。", scrolled = true, ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
             // l10n:keep agent screen result
-            return after(before, r.snap, gen, "已提交${dirWord}滚动${if (r.el.kind == ElementKind.LIST) "列表 [${r.el.id}]" else ""}。", scrolled = true, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
+            return after(before, r.snap, gen, "已提交${dirWord}滚动${if (r.el.kind == ElementKind.LIST) "列表 [${a.elementId ?: targetId}]" else ""}。", scrolled = true, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
         } finally { r.cap.recycle() }
     }
 
@@ -1295,7 +1522,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     }
 
     private fun tapXY(a: PhoneAction.TapXY, gen: Long, allowed: () -> Boolean,
-                      coordinateAdmission: ((() -> Boolean) -> Boolean)?, deadline: ActionDeadline): ActionResult {
+                      actionSourcesAllowed: (Set<String>) -> Boolean, coordinateAdmission: ((() -> Boolean) -> Boolean)?, deadline: ActionDeadline): ActionResult {
         val snap = latest
         if (snap == null || snap.id != a.screenId) {
             val now = observeQuiet()
@@ -1303,11 +1530,19 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             return ActionResult(false, "屏幕编号 ${a.screenId} 已过期，坐标对不上了。请重新 screen 加 image 再点。", now)
         }
         // l10n:keep agent screen result
+        if (snap.hidden) return ActionResult(false, "这一屏读不到内容（可能受敏感视图策略限制），不盲点。请 handoff。", observeQuiet())
+        // l10n:keep agent screen result
         val image = snap.image?.takeIf { visual.imageAccepted(snap.id) && coordinateEpochCurrent(snap) }
             ?: return ActionResult(false, "屏幕 ${a.screenId} 没有已通过本次过滤的截图。坐标操作要先用 screen 加 image 拿一张实际保留的截图。")
         val geometry = image.geometry
         // l10n:keep agent screen result
-        if (!image.isFresh(SystemClock.uptimeMillis())) return ActionResult(false, "截图已超过 30 秒，没有点击。请重新 screen 加 image 再点。", observeQuiet())
+        if (!image.isFresh(SystemClock.uptimeMillis())) return ActionResult(false, "截图已超过 ${image.ttlMs / 1_000} 秒，没有点击。请重新 screen 加 image 再点。", observeQuiet())
+        val swipe = a.gesture == PhoneAction.CoordinateGesture.SWIPE
+        val secretPath = image.secretBounds.any {
+            it.intersectsSegment(a.x, a.y, if (swipe) a.x2 ?: a.x else a.x, if (swipe) a.y2 ?: a.y else a.y)
+        }
+        if (secretPath && !lifted.secretFields)
+            return ActionResult(false, "截图手势经过已遮罩的密码 / 验证码区域，不代操作。请交给用户。") // l10n:keep agent safety result
         val point = geometry.toScreen(a.x, a.y)
             // l10n:keep agent screen result
             ?: return ActionResult(false, "坐标 (${a.x}, ${a.y}) 不在这张截图里（${geometry.width}×${geometry.height}）。")
@@ -1315,8 +1550,6 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         if (snap.ownApp && !lifted.ownApp) return ActionResult(false, "这是 DSH 自己的界面，不操作。")
         // l10n:keep agent screen result
         if (snap.protectedPage && !lifted.systemPages) return ActionResult(false, "这是系统权限 / 安全相关页面，DSH 不在这里点击。需要的话请用 handoff 交给用户。")
-        // l10n:keep agent screen result
-        if (snap.hidden || snap.unreadable) return ActionResult(false, "这一屏读不到内容（可能受敏感视图策略限制），不盲点。请 handoff。", observeQuiet())
         val end = if (a.gesture == PhoneAction.CoordinateGesture.SWIPE) {
             if (a.durationMs !in 100..2_000) return ActionResult(false, "滑动时长须为 100–2000 毫秒。") // l10n:keep
             geometry.toScreen(a.x2 ?: -1, a.y2 ?: -1)
@@ -1324,36 +1557,28 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         } else null
         val beforeImage: ImageObservation
         val dispatchObservation: ScreenObservation
-        val originalScope = visual.scope(snap.id)
-        // Taken before verifying: a window shown after it refuses the start even when the scope is unknown.
-        val transitions = visual.transitions()
-        val ordinary = if (a.gesture == PhoneAction.CoordinateGesture.TAP) snap.visualEvidence?.target(point.first, point.second) else null
+        // Events after this read trigger one fresh local check on main, outside the Tasks lock.
+        var transitions = visual.transitions()
         val cap = capture()
+        var sources = cap.windows.mapNotNull { it.packageName }.toSet()
         try {
             // l10n:keep agent screen result
-            if (unavailable(cap)) return ActionResult(false, "这一屏读不到内容（可能受敏感视图策略限制），不盲点。请 handoff。", toSnapshot(publish(cap, false)))
-            // l10n:keep agent screen result
+            if (cap.hiddenWindowTitle != null) return ActionResult(false, "这一屏读不到内容（可能受敏感视图策略限制），不盲点。请 handoff。", toSnapshot(publish(cap, false)))
             val current = observation(cap)
-            if (!current.reusableCoordinates(snap.observation)) {
+            if (!coordinatePageAllowed(cap) || !current.reusableCoordinates(snap.observation, point, end)) {
                 val reason = if (current.hasSecretFields || snap.observation.hasSecretFields)
                     "当前或上次观察含密码 / 验证码 / 支付框，不执行坐标手势。请 handoff 交给用户。" // l10n:keep agent safety result
-                else "无法确认当前界面仍与截图一致，没有点击。请重新看屏幕。" // l10n:keep agent screen result
+                else "截图目标附近或当前应用已变化，没有点击。请重新看屏幕。" // l10n:keep agent screen result
                 return ActionResult(false, reason, toSnapshot(publish(cap, false)))
-            }
-            // The same shared classifier is re-run on the full fresh tree, including ACTION_CLICK,
-            // ancestry and every overlapping branch. A grant cannot preserve an obsolete classification.
-            if (ordinary != null && (visual.scope(snap.id) !== originalScope ||
-                    visualEvidence(cap)?.target(point.first, point.second) != ordinary)) {
-                return ActionResult(false, "截图中的目标或可确认范围已变化，没有执行。请重新读屏。", toSnapshot(publish(cap, false))) // l10n:keep agent safety result
             }
             val shot = captureVerificationShot(cap)
             val currentImage = shot?.observation
             if (cancelled(gen)) throw InterruptedException()
             // l10n:keep agent screen result
-            if (currentImage == null || !image.sameViewportAs(currentImage, SystemClock.uptimeMillis())) {
+            if (currentImage == null || image.reusablePoint(currentImage, a.x, a.y, SystemClock.uptimeMillis()) != point) {
                 val refreshed = publish(cap, false)
                 return ActionResult(false,
-                    "截图已过期、窗口几何已变化或无法重新截图，没有点击。请重新 screen 加 image 再点。",
+                    "截图已过期或无法重新截图，没有点击。请重新 screen 加 image 再点。",
                     toSnapshot(refreshed).copy(secure = refreshed.hidden || shot?.secure == true))
             }
             beforeImage = currentImage
@@ -1364,10 +1589,38 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         if (!coordinateEpochCurrent(snap) || !visual.consume(snap.id)) return ActionResult(false, "本次截图已失效，没有执行。请重新读屏。") // l10n:keep agent result
         snap.image = null
         val before = clock.count
-        val dispatchScope = visual.scope(snap.id)
+        var dispatchScope = visual.currentScope()
+        val waitScope = runtimeWaits.current()
         val admission = coordinateAdmission ?: { claim: () -> Boolean -> allowed() && claim() }
+        val revalidate = {
+            if (abortGen != gen || !published() || !availability().ok || !image.isFresh(SystemClock.uptimeMillis())) false
+            else {
+                val checked = visual.revalidateCoordinates(transitions, image.readableTree) {
+                    val left = actionDeadline - SystemClock.uptimeMillis()
+                    if (left <= 0 || deadline.permits() == false) false
+                    else {
+                        val fresh = capture(minOf(CAPTURE_MS, left))
+                        try {
+                            // The worker's invocation scope is captured before posting; main has no thread-local scope.
+                            waitScope?.recordNodes(fresh.visitedNodes.toLong())
+                            sources = fresh.windows.mapNotNull { it.packageName }.toSet()
+                            coordinatePageAllowed(fresh) &&
+                                observation(fresh).reusableCoordinates(snap.observation, point, end)
+                        } finally { fresh.recycle() }
+                    }
+                }
+                if (checked == null) false
+                else { dispatchScope = visual.currentScope(); transitions = checked; true }
+            }
+        }
+        var gestureAttempted = false
         val start: (() -> Boolean) -> Boolean = { send ->
-            actuator.coordinateStart({ published() && abortGen == gen && !overlay.editing && coordinateEpochCurrent(snap) && visual.isCurrent(dispatchScope, transitions) }, admission, deadline, send)
+            actuator.coordinateStart({ published() && abortGen == gen && !overlay.editing && coordinateEpochCurrent(snap) &&
+                image.isFresh(SystemClock.uptimeMillis()) && (!secretPath || lifted.secretFields) &&
+                visual.isCurrent(dispatchScope, transitions) && actionSourcesAllowed(sources) }, admission, deadline, revalidate) {
+                gestureAttempted = true
+                send()
+            }
         }
         // l10n:keep agent screen result
         val accepted = when (a.gesture) {
@@ -1376,13 +1629,22 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             PhoneAction.CoordinateGesture.SWIPE -> actuator.swipe(point.first, point.second, end!!.first, end.second, a.durationMs, start)
         }
         if (!accepted) {
-            val message = "系统未确认手势完成；可能已产生部分效果，请先读屏，不要直接重试。" // l10n:keep
+            val message = coordinateFailureMessage(gestureAttempted)
+            if (!gestureAttempted) return ActionResult(false, message, deadlineReached = deadline.blocked)
             if (cancelled(gen)) return ActionResult(false, message)
             return after(before, snap, gen, message, previousImage = beforeImage, ok = false, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
         }
         // l10n:keep agent screen result
         val verb = when (a.gesture) { PhoneAction.CoordinateGesture.TAP -> "点击"; PhoneAction.CoordinateGesture.LONG -> "长按"; PhoneAction.CoordinateGesture.SWIPE -> "滑动" }
         return after(before, snap, gen, "已提交${verb}截图上的 (${a.x}, ${a.y})。", previousImage = beforeImage, beforeDispatch = dispatchObservation, dispatchDeadline = deadline)
+    }
+
+    /** Local comparison must not hide a newly protected page whose title lies outside the neighbourhood. */
+    private fun coordinatePageAllowed(cap: Capture): Boolean {
+        if (cap.hiddenWindowTitle != null) return false
+        if (cap.ownAppInFront && !lifted.ownApp) return false
+        val titles = cap.windows.mapNotNull { it.title } + ProtectedPages.titleTexts(cap.windows.firstOrNull()?.root, cap.screen.height)
+        return lifted.systemPages || !ProtectedPages.isProtected(cap.packageName, titles)
     }
 
     /** Waits for the UI to settle, reads the new screen (`+` marks) and says whether anything changed. */
@@ -1430,12 +1692,13 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                 !snap.protectedPage && old != null && observation.sameContext(old)
             try {
                 if ((compareFrame || readLocal) && remaining > 300) {
-                    val capturedTransitions = visual.transitions()
                     val shot = shooter.shoot(cap.windows.singleOrNull(), cap.screen, emptyList(), emptyList(),
                         minOf(2_500, remaining - 300), image = false,
                         readLocalText = readLocal,
                         localTextPrivacyAllowed = readLocal,
-                        localTextCancelled = { !ocrAllowed(cap, snap, gen) || localOcr.enabledEpoch() != epoch })
+                        localTextCancelled = { !ocrAllowed(cap, snap, gen) || localOcr.enabledEpoch() != epoch },
+                        readableTree = observation.readableTree)
+                    val completedTransitions = visual.transitions()
                     screenshotSecure = shot.secure
                     if (screenshotSecure) {
                         visual.observed(null, null)
@@ -1450,8 +1713,8 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                         var result = shot.visualText()!!
                         if (SystemClock.uptimeMillis() < actionDeadline && epoch == localOcr.enabledEpoch() &&
                             ocrAllowed(cap, snap, gen)) {
-                            if (!result.sensitiveText && result.hasPoints && shot.observation != null &&
-                                visual.candidate(snap.id, capturedTransitions)) {
+                            if (result.hasPoints && shot.observation != null &&
+                                imageCandidate(snap, cap, shot, completedTransitions, actionDeadline) != null) {
                                 snap.image = shot.observation
                                 snap.ocrOnlyEpoch = epoch
                                 result = result.numbered((snap.screen.elements.maxOfOrNull { it.id } ?: 0) + 1,
@@ -1495,7 +1758,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                 io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillNavigationWitness(it.uid, it.version, it.updated, it.signers)
             } else null
             return ActionResult(ok, message + note + visualNote,
-                toSnapshot(snap, if (snap.ocrScreen == null) text + ocrText else text).copy(secure = snap.hidden || screenshotSecure),
+                toSnapshot(snap, if (snap.ocrScreen == null) text + ocrText else text).copy(secure = screenshotSecure),
                 navigationWitness = witness, screenChanged = ScreenVerdict.screenChanged(comparable, changed, appReported))
         } finally { cap.recycle() }
     }
@@ -1506,7 +1769,8 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         val remaining = actionDeadline - SystemClock.uptimeMillis()
         if (remaining <= 0) return null
         val shot = shooter.shoot(window, cap.screen, emptyList(), emptyList(), minOf(2_500, remaining), image = false,
-            localTextCancelled = { !published() || Thread.currentThread().isInterrupted })
+            localTextCancelled = { !published() || Thread.currentThread().isInterrupted },
+            readableTree = !unavailable(cap) && !cap.truncated && !cap.partial && ScreenFormat.index(cap.windows).isNotEmpty())
         if (shot.secure) visual.observed(null, null)
         return shot
     }
@@ -1535,11 +1799,11 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         var condition: ConditionCheck? = null
         var privateFrame: RuntimeFrame? = null
         val scope = runtimeWaits.current()
-        val limit = scope?.limit(timeoutMs) ?: timeoutMs
+        val expected = scope?.request?.condition?.takeIf { runtimeCondition }
+        val limit = scope?.limit(if (expected != null) RuntimeDriverWait.DEFAULT_CONDITION_MS else timeoutMs) ?: timeoutMs
         val extra = if (scope == null) unfinishedMs else if (scope.request.timeoutMs != null) 0L
             else minOf(unfinishedMs, (scope.request.remainingMs() - limit).coerceAtLeast(0))
         val end = clock.nowMs() + limit + extra
-        val expected = scope?.request?.condition?.takeIf { runtimeCondition }
         val localAction = scope?.request?.onLocalAction?.takeIf { runtimeCondition }
         fun frame(observed: ScreenObservation): RuntimeFrame =
             privateFrame ?: runtimeCapture(cap!!, observed).also { privateFrame = it }
@@ -1571,6 +1835,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                     }
                 }, unfinishedMs = extra, fixedFallback = fixedFallback,
                 yieldForLocalAction = localAction?.let { detect -> { observed -> detect(frame(observed)) } },
+                refreshIncomplete = scope != null && runtimeCondition,
             )
             scope?.record(waited.waitMs, waited.waitedFor, (condition as? ConditionCheck.Ambiguous)?.candidates.orEmpty())
             if (waited.yieldedForLocalAction) scope?.recordLocalActionYield()
@@ -1614,10 +1879,8 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     /** Uses the full captured tree, independently of the old target or rendered-page budget. */
     private fun refuseRuntimeSensitive(cap: Capture): ActionResult? {
         val scope = runtimeWaits.current() ?: return null
-        if (!scope.request.shouldStopForSensitive(cap.hiddenWindowTitle != null) {
-                secretFieldBounds(cap.windows).isNotEmpty()
-            }) return null
-        val message = "当前页面受保护或含密码、验证码输入，已停止计划。请交回用户。" // l10n:keep
+        if (!scope.request.shouldStopForSensitive(cap.hiddenWindowTitle != null)) return null
+        val message = "当前应用隐藏了无障碍内容，已停止计划。请交回用户。" // l10n:keep
         scope.recordStop(RuntimeStop(PlanOutcome.SENSITIVE, message))
         return ActionResult(false, message, toSnapshot(publish(cap, false)))
     }
@@ -1640,14 +1903,14 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     private fun runtimeCapture(cap: Capture, observed: ScreenObservation): RuntimeFrame {
         val snap = formatCapture(cap, false, "${screen.prefix}0", observed)
         return RuntimeFrame(toSnapshot(snap), snap.screen, snap.runtimeKeys, snap.runtimeComplete,
-            observed.hasSecretFields, snap.treeNodeVisits)
+            observed.hasSecretFields, snap.treeNodeVisits, targetComplete = snap.targetComplete)
     }
 
     private fun looksUnfinished(cap: Capture, previousPoorTree: Boolean): Boolean =
         cap.hiddenWindowTitle == null &&
             (cap.windows.isEmpty() || (ScreenFormat.textCount(cap.windows) < ScreenFormat.POOR_TREE && !previousPoorTree))
 
-    /** Classifies metadata from the caller's successful refresh, without another platform read. */
+    /** Classifies the current native node's metadata without another platform read. */
     private fun isSecretField(node: AccessibilityNodeInfo): Boolean {
         val hint = ScreenFormat.clean(node.hintText?.toString())
             ?: if (node.isShowingHintTextCompat()) ScreenFormat.clean(node.text?.toString()) else null
@@ -1662,14 +1925,17 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         var got: String? = null
         while (true) {
             if (!node.refresh()) return null
-            got = if (node.isShowingHintTextCompat()) "" else node.text?.toString().orEmpty()
-                .ifEmpty { service.eventTexts.text(node).orEmpty() } // fields that show their text only in events
+            got = readBackText(node)
             val match = readBackMatch(got, expected, ignoreSpaces)
             if (match == ReadBackMatch.SAME || match == ReadBackMatch.FORMATTED ||
                 SystemClock.uptimeMillis() > deadline || cancelled(gen)) return got
             clock.pause(100) { cancelled(gen) }
         }
     }
+
+    private fun readBackText(node: AccessibilityNodeInfo): String =
+        if (node.isShowingHintTextCompat()) "" else node.text?.toString().orEmpty()
+            .ifEmpty { service.eventTexts.text(node).orEmpty() } // fields that show their text only in events
 
     private fun AccessibilityNodeInfo.isShowingHintTextCompat() = android.os.Build.VERSION.SDK_INT >= 26 && isShowingHintText
 
@@ -1730,12 +1996,13 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     } == true
 
     private fun capture(timeoutMs: Long = CAPTURE_MS, typed: Boolean = false): Capture {
-        val transitions = if (typed) visual.transitions() else null
+        val imageTransitions = visual.transitions()
+        val transitions = imageTransitions.takeIf { typed }
         val events = if (typed) clock.count else null
         // Cache invalidation is a qualification input, not an assertion of an atomic WMS snapshot.
         val fresh = Build.VERSION.SDK_INT in 34..37 && runCatching { service.clearCache() }.getOrDefault(false)
         try {
-            return TreeCapture.capture(service, screenBox(), ownPackage, timeoutMs, transitions.takeIf { fresh }, events.takeIf { fresh }).also { cap ->
+            return TreeCapture.capture(service, screenBox(), ownPackage, timeoutMs, transitions.takeIf { fresh }, events.takeIf { fresh }, imageTransitions).also { cap ->
                 runtimeWaits.current()?.recordNodes(cap.visitedNodes.toLong())
                 val window = cap.windows.singleOrNull()
                 val titles = cap.windows.mapNotNull { it.title } + ProtectedPages.titleTexts(window?.root, cap.screen.height)
@@ -1763,9 +2030,26 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
 
     private fun unavailable(cap: Capture) = WindowContent.unavailable(cap.hiddenWindowTitle != null, cap.unreadableWindowTitle != null, cap.windows)
 
+    /** Events during capture invalidate its source metadata; later events may recheck that same image scope. */
+    private fun imageCandidate(snap: Snapshot, cap: Capture, shot: Shot,
+                               completedTransitions: Long, deadline: Long): Set<String>? {
+        val capturedTransitions = cap.imageTransitions ?: return null
+        val packages = ImageReadSources.knownPackages(cap, shot, ownPackage) ?: return null
+        val accepted = visual.candidate(snap.id, capturedTransitions, snap.observation.readableTree,
+            packages, completedTransitions) {
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining <= 0 || !published()) null
+            else TreeCapture.imagePackages(service, cap.screen, minOf(CAPTURE_MS, remaining), shot, ownPackage)?.let { (current, visits) ->
+                runtimeWaits.current()?.recordNodes(visits.toLong())
+                current
+            }
+        }
+        return packages.takeIf { accepted }
+    }
+
     private fun observation(cap: Capture) = ScreenObservation(
         cap.packageName, cap.windows, cap.screen, cap.keyboardShown, unavailable(cap), cap.truncated || cap.partial,
-        ScreenFormat.observationKeys(cap.windows),
+        ScreenFormat.observationKeys(cap.windows), cap.visualOcclusions, cap.imagePackages,
     )
 
     private fun locate(cap: Capture, el: ScreenElement): IndexedElement? =
@@ -1800,7 +2084,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         } else if (cap.unreadableWindowTitle != null) {
             val name = cap.unreadableWindowTitle.takeIf { it.isNotBlank() }?.let { "「$it」" } ?: ""
             // l10n:keep agent screen result
-            note("unreadable", "提示：当前无法读取这一屏${name}的有效内容，可能受敏感视图策略限制（Android 14 起密码、支付、验证页会被系统过滤）。读不到也点不了；能看图的模型可以 screen 加 image，否则请 handoff。")
+            note("unreadable", "提示：当前无法读取这一屏${name}的有效内容。可用 screen 加 image 获取截图，再经确认使用 tap_xy；没有可用截图时请 handoff。")
         // l10n:keep agent screen result
         } else if (cap.windows.isEmpty()) note("empty", "提示：读不到前台界面（可能是锁屏、安全页面或系统界面）。")
         val previous = latest?.takeIf { it.packageName == pkg }?.screen?.keys
@@ -1810,6 +2094,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                 screenWidth = cap.screen.width, screenHeight = cap.screen.height, keyboardShown = cap.keyboardShown,
                 windows = cap.windows, detail = detail, previousKeys = previous, notes = notes.map { it.second },
                 unreadable = cap.unreadableWindowTitle != null,
+                captureComplete = cap.targetComplete && runtimeComplete(cap),
             ),
         )
         var formatted = format(notes)
@@ -1826,7 +2111,8 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             id, formatted, pkg, appLabel, protectedPage, cap.ownAppInFront,
             cap.hiddenWindowTitle != null, cap.unreadableWindowTitle != null, observed, noteKeys,
             visualEvidence(cap), cap.windows.mapNotNull { it.packageName }.toSet(),
-            runtimeKeys(cap, observed), runtimeComplete(cap), cap.visitedNodes.toLong(),
+            runtimeKeys(cap, observed), runtimeComplete(cap), cap.targetComplete, cap.visitedNodes.toLong(),
+            ScreenFormat.index(cap.windows).map { it.element },
         )
     }
 
@@ -1841,7 +2127,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     }
 
     private fun toSnapshot(s: Snapshot, text: String = (s.ocrScreen ?: s.screen).text) =
-        ScreenSnapshot(s.id, text, s.appLabel, s.packageName, secure = s.hidden, poorTree = s.screen.poorTree, readPackages = s.readPackages, focus = s.focus)
+        ScreenSnapshot(s.id, text, s.appLabel, s.packageName, hidden = s.hidden, poorTree = s.screen.poorTree, readPackages = s.readPackages, focus = s.focus)
 
     /** A fresh text snapshot for an action result; null when the screen can't be read now. */
     private fun observeQuiet(): ScreenSnapshot? {
@@ -1910,6 +2196,7 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         // l10n:keep agent focus result
         private const val FOCUS_CHANGED = "原焦点、选区或任务状态已变化，未提交输入；请重新读屏，不会自动改靶。"
         // l10n:keep agent focus result
+        private const val SUBMIT_CHANGED = "原输入目标、内容或任务状态已变化，没有继续提交；请核对原输入框，不要重复输入或自动提交。" // l10n:keep agent input receipt
         private const val FOCUS_UNKNOWN = "已尝试一次焦点输入，但有限回读不足以确认结果；可能已产生效果，不要重发或切换输入方式。"
 
 

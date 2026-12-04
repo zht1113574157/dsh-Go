@@ -2,6 +2,8 @@ package io.github.ccch1mneyyy.dsh_app.phone.background
 
 import io.github.ccch1mneyyy.dsh_app.phone.SafetyRules
 import io.github.ccch1mneyyy.dsh_app.phone.SensitiveWords
+import java.security.MessageDigest
+import java.util.Base64
 
 // The compact screen text format, shared with the main-screen reader. Pure Kotlin:
 // an [Element] model plus [render], role words, sensitive-word detection and number
@@ -45,6 +47,23 @@ data class Element(
     val bounds: ElementBounds? = null,
     /** Native input name, kept separate from a label that may display entered text. */
     val inputLabel: String? = null,
+    /** Native search field classification carried in the existing element flags. */
+    val isSearchField: Boolean = false,
+    /** Native identity used only for dispatch; not the runtime's local window group. */
+    val nativeWindowId: Int? = null,
+    val nativeBounds: ElementBounds? = null,
+    val nativeChecked: Boolean? = null,
+    /** Hash of the complete masked native label, before display clipping. */
+    val nativeLabelHash: String? = null,
+    /** Same-capture multiplicity before the emitted prefix is capped. */
+    val nativeIdentityCount: Int? = null,
+    /** Native capture completeness, before the wire prefix is capped. */
+    val nativeCaptureComplete: Boolean = false,
+    /** Same-dispatch literal projection only; never part of ordinary screen arrays or identity. */
+    internal val selectorRecordable: Boolean? = null,
+    /** Public canonical target from this same selection, separate from the requested predicate. */
+    internal val selectorResolved: io.github.ccch1mneyyy.dsh_app.phone.runtime.PlanSelector.Literal? = null,
+    internal val selectorResolvedRecordable: Boolean? = null,
 )
 
 object BackgroundTree {
@@ -61,7 +80,8 @@ object BackgroundTree {
         var textBytes = 1024L
         var wireBytes = 1024L
         for ((index, element) in elements.take(600).withIndex()) {
-            val strings = listOf(element.role, element.label, element.viewId.orEmpty(), element.inputLabel.orEmpty()) + element.states
+            val strings = listOf(element.role, element.label, element.viewId.orEmpty(), element.inputLabel.orEmpty()) +
+                listOfNotNull(element.nativeLabelHash) + element.states
             // Check length before UTF-8 conversion; never shorten an action fingerprint.
             if (strings.any { it.length > 4096 }) return index
             val nextWire = strings.sumOf { it.toByteArray(Charsets.UTF_8).size.toLong() + it.length * 2L + 16 } + 64
@@ -102,6 +122,22 @@ object BackgroundTree {
         else -> redact(cap(text))
     }
 
+    /** The dispatch identity uses the full masked name; only the displayed label is capped. */
+    fun labelHash(text: String, name: String, filled: Boolean, password: Boolean, secret: Boolean): String {
+        val full = when {
+            password -> ""
+            secret -> if (filled) "$name ${SafetyRules.MASK}".trim() else name
+            else -> text
+        }
+        val clean = redact(full.replace('\n', ' ').replace('\r', ' ').trim())
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (char in clean) {
+            digest.update((char.code ushr 8).toByte())
+            digest.update(char.code.toByte())
+        }
+        return Base64.getEncoder().encodeToString(digest.digest())
+    }
+
     /** Only text explicitly reported as a shown hint can supply an input name. */
     fun inputLabel(description: String?, hint: String?, text: String?, showingHint: Boolean, viewId: String?): String? {
         val name = sequenceOf(description, hint, text.takeIf { showingHint },
@@ -129,7 +165,10 @@ object BackgroundTree {
 
     fun cap(text: String, max: Int = LINE_CAP): String {
         val clean = text.replace('\n', ' ').replace('\r', ' ').trim()
-        return if (clean.length <= max) clean else clean.take(max - 1) + "…"
+        if (clean.length <= max) return clean
+        var end = max - 1
+        if (end > 0 && Character.isHighSurrogate(clean[end - 1]) && Character.isLowSurrogate(clean[end])) end--
+        return clean.take(end) + "…"
     }
 
     /**

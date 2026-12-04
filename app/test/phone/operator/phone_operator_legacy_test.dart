@@ -280,12 +280,21 @@ void main() {
     final short = '$native\n$header\n[2] 文字区域 "Other"';
     final split = '${'A' * 58}🔎suffix';
     final transported = '$native\n$header\n[2] 文字区域 "${'A' * 58}?…"';
-    for (final (before, after, text, outcome) in [
+    final replacement = '$native\n$header\n[2] 文字区域 "${'A' * 58}�…"';
+    final intact = '$native\n$header\n[2] 文字区域 "${'A' * 58}…"';
+    final cases = [
       (clipped, native, full, PhoneOperatorOutcome.unknown),
       (native, clipped, full, PhoneOperatorOutcome.unknown),
       (transported, native, split, PhoneOperatorOutcome.unknown),
+      (native, transported, split, PhoneOperatorOutcome.unknown),
+      (replacement, native, split, PhoneOperatorOutcome.unknown),
+      (native, replacement, split, PhoneOperatorOutcome.unknown),
+      (intact, native, split, PhoneOperatorOutcome.unknown),
+      (native, intact, split, PhoneOperatorOutcome.unknown),
       (short, native, full, PhoneOperatorOutcome.done),
-    ]) {
+    ];
+    final outcomes = <PhoneOperatorOutcome>[];
+    for (final (before, after, text, _) in cases) {
       final command = jsonEncode({
         'do': 'read',
         'expect': {
@@ -293,9 +302,10 @@ void main() {
         },
       });
       final h = Harness([PhoneOperatorToolOutput(after)]);
-      expect((await h.run(command, before)).outcome, outcome);
+      outcomes.add((await h.run(command, before)).outcome);
       expect(h.calls.map((call) => call.$1), ['screen']);
     }
+    expect(outcomes, cases.map((testCase) => testCase.$4));
   });
 
   test('a legacy read does not use a native index to discard earlier visual presence', () async {
@@ -1295,6 +1305,33 @@ void main() {
       final protected = await h.legacy.initial(PhoneOperatorToolOutput(text), h.cancel, background: true);
       expect(protected.outcome, PhoneOperatorOutcome.sensitive);
     }
+    expect(h.calls, isEmpty);
+  });
+
+  test('hidden accessibility statuses stay protected while screenshot refusal keeps native text', () async {
+    for (final background in [false, true]) {
+      final h = Harness();
+      final id = background ? 'b9' : 's9';
+      final hidden = '屏幕 $id · 商店\n当前应用隐藏了无障碍内容，无法读取或操作。请 handoff。';
+      final result = await h.legacy.initial(PhoneOperatorToolOutput(hidden), h.cancel, background: background);
+      expect(result.outcome, PhoneOperatorOutcome.sensitive);
+      expect(result.screen.text, isEmpty);
+      final ordinary = '屏幕 $id · 商店 · 竖屏 · 键盘收起 · 共 1 项\n顶部\n  [1] 按钮 Next\n'
+          '提示：这个窗口禁止截屏，只有文字，没有截图；不能使用 tap_xy 或 OCR。';
+      final readable = await h.legacy.initial(PhoneOperatorToolOutput(ordinary), h.cancel, background: background);
+      expect(readable.outcome, PhoneOperatorOutcome.done);
+      expect(readable.screen.text, ordinary);
+      expect(h.calls, isEmpty);
+    }
+    const status = '屏幕 b7 · 后台屏 · 应用隐藏了无障碍内容，已交还用户';
+    final h = Harness();
+    final hidden = await h.legacy.initial(const PhoneOperatorToolOutput(status), h.cancel, background: true);
+    expect(hidden.outcome, PhoneOperatorOutcome.sensitive);
+    expect(hidden.screen.text, isEmpty);
+    const label = '$status · 竖屏 · 键盘收起 · 共 1 项\n顶部\n  [1] 按钮 Next';
+    final ordinary = await h.legacy.initial(const PhoneOperatorToolOutput(label), h.cancel, background: true);
+    expect(ordinary.outcome, PhoneOperatorOutcome.done);
+    expect(ordinary.screen.text, label);
     expect(h.calls, isEmpty);
   });
 

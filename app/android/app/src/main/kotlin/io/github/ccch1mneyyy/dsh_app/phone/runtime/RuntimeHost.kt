@@ -17,6 +17,8 @@ data class RuntimeFrame(
     val treeNodeVisits: Long? = null,
     /** Metadata fields actually present in observationKeys; learning cannot compare unlike layouts. */
     internal val observationMetadataKeys: Set<String> = emptySet(),
+    /** All eligible target windows were captured; required only when resolving an ordinal. */
+    val targetComplete: Boolean = complete,
 )
 
 sealed interface ConditionCheck {
@@ -24,6 +26,15 @@ sealed interface ConditionCheck {
     data object Pending : ConditionCheck
     data class Ambiguous(val candidates: List<PlanCandidate>) : ConditionCheck
 }
+
+/** A new confirmation needs another native capture before any physical input. */
+enum class DispatchTargetAdmission { ALLOW, RECHECK, REFUSE }
+
+/** This invocation's existing confirmation only; not a new policy or a reusable grant. */
+data class DispatchTargetConfirmation(val reason: String, val packageName: String?, val sentence: String,
+                                      val targetProjection: String)
+data class DispatchTargetAuthorization(val target: io.github.ccch1mneyyy.dsh_app.phone.TargetInfo,
+                                       val confirmation: DispatchTargetConfirmation?)
 
 /** Wait durations use driver clocks; write admission retains the original elapsed deadline. */
 data class RuntimeWait(
@@ -33,7 +44,7 @@ data class RuntimeWait(
     val condition: ((RuntimeFrame) -> ConditionCheck)? = null,
     /** Present only for changed in an action condition; never substitute a previously published frame. */
     val onBeforeDispatch: ((RuntimeFrame?) -> Unit)? = null,
-    /** Local plans stop on explicit protected-window or secret-field evidence already captured. */
+    /** Local plans stop when the app explicitly hides its accessibility content. */
     val stopOnSensitive: Boolean = false,
     /** Detection only: return the retained observation to the host before any local action. */
     val onLocalAction: ((RuntimeFrame) -> Boolean)? = null,
@@ -47,9 +58,16 @@ data class RuntimeWait(
     val deadlineElapsedMs: Long? = null,
     /** Reuse an existing native target capture; never request a read, focus action or wait. */
     internal val onExistingDispatchCapture: ((RuntimeFrame?) -> Unit)? = null,
+    /** Only an explicitly literal action may select again on its final native capture. */
+    internal val dispatchSelector: PlanSelector.Literal? = null,
+    /** Apply the existing host policy to the actual native target, before input. */
+    internal val onDispatchTarget: ((io.github.ccch1mneyyy.dsh_app.phone.TargetInfo) -> DispatchTargetAdmission)? = null,
+    /** Same-call projection used only to return a newly unapproved native target before input. */
+    internal val dispatchTargetAuthorization: (() -> DispatchTargetAuthorization?)? = null,
+    /** Actual native target metadata from this dispatch, not reconstructed from rendered labels. */
+    internal val onDispatchTargetObserved: ((io.github.ccch1mneyyy.dsh_app.phone.TargetInfo) -> Unit)? = null,
 ) {
-    internal fun shouldStopForSensitive(hidden: Boolean, hasSecretFields: () -> Boolean): Boolean =
-        stopOnSensitive && (hidden || hasSecretFields())
+    internal fun shouldStopForSensitive(hidden: Boolean): Boolean = stopOnSensitive && hidden
 }
 
 /** An immutable copy retained by the invocation even if its worker is subsequently retired. */
@@ -74,6 +92,8 @@ data class RuntimeDispatch(
     val inputLabel: String? = null,
     val yieldedForLocalAction: Boolean = false,
     internal val localActions: List<LocalActionResult> = emptyList(),
+    /** Original repair region proved unique and equal to the bound region on this dispatch capture. */
+    internal val repairRegionAtDispatch: PlanSelector.Literal? = null,
     /** Audit decision of a refused auxiliary action; never serialized into a model selector. */
     internal val localDecision: String? = null,
 )

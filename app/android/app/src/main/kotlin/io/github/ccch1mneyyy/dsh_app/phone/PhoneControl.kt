@@ -140,6 +140,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             "phone_confirm_long_tap" -> R.string.phone_confirm_long_tap
             "phone_confirm_type" -> R.string.phone_confirm_type
             "phone_confirm_submit" -> R.string.phone_confirm_submit
+            "phone_confirm_existing_submit" -> R.string.phone_confirm_existing_submit
             "phone_confirm_tap_xy" -> R.string.phone_confirm_tap_xy
             "phone_confirm_background_coordinate" -> R.string.phone_confirm_background_coordinate
             "phone_confirm_visual_main" -> R.string.phone_confirm_visual_main
@@ -198,6 +199,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         commit = { prefs.edit().putString("skillReplayOutcomesV1", it).commit() },
         process = java.util.UUID.randomUUID().toString().replace("-", ""))
     private val skillRuns = PhoneSkillRuns(skillTrace)
+    override fun skillRepairTarget(owner: PhoneTasks.Owner) = skillRuns.repairTarget(owner)
     override fun recordPlanRun(owner: PhoneTasks.Owner, plan: PhonePlan, result: PhonePlanResult,
                                traceStart: Int?, traceEnd: Int?) {
         skillRuns.recordPlan(owner, plan, result, traceStart, traceEnd)
@@ -222,7 +224,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             }
         }
         return PhoneSkillPlanResolver.resolve(name, params, owner, skillRuns, worker,
-            currentApps = system::currentSkillApps, onPrepared = onPrepared)
+            currentApps = system::currentSkillApps, onStateChange = learnedSkills::publishOutcome, onPrepared = onPrepared)
     }
     private fun learnsSkills() = prefs.getBoolean(K_LEARN_SKILLS, prefs.getBoolean(K_SKILL_PROMPT, true))
     private val learnedSkills = PhoneSkillService(skillRuns, ::learnsSkills, { on ->
@@ -567,8 +569,11 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         return try {
             PhoneGuest.writeFiles(rootfs, app.assets.open("phone/skills.mjs").bufferedReader().use { it.readText() })
             tasks.clearStop()
-            val ep = bridge.start(withTcp = prefs.getBoolean(K_TCP_FALLBACK, false))
-            PhoneGuest.writeConfig(rootfs, ep)
+            val withTcp = prefs.getBoolean(K_TCP_FALLBACK, false)
+            synchronized(bridge) {
+                val ep = bridge.start(withTcp = withTcp)
+                PhoneGuest.writeConfig(rootfs, ep)
+            }
             refreshScreenOff()
             emitStatus()
             true
@@ -596,20 +601,24 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      */
     fun onEngineReady() {
         // Grace period: the client's first connection normally lands before the login line anyway.
-        ticker.schedule({ checkReached() }, 5, TimeUnit.SECONDS)
+        val token = bridge.endpoint?.token ?: return
+        ticker.schedule({ checkReached(token) }, 5, TimeUnit.SECONDS)
     }
 
-    private fun checkReached() {
-        if (!bridge.listening || bridge.authenticatedConnections > 0) return
-        val ep = bridge.endpoint ?: return
-        if (ep.tcpPort != null) {
-            logger("[dsh-app] phone control: DSH did not connect to the phone bridge (unix socket nor loopback)")
-            return
-        }
-        logger("[dsh-app] phone control: DSH did not reach the unix socket; adding the loopback fallback")
+    private fun checkReached(token: String) {
         try {
-            val next = bridge.addTcp() ?: return
-            rootfs?.let { PhoneGuest.writeConfig(it, next) }
+            synchronized(bridge) {
+                if (!bridge.listening || bridge.authenticatedConnections > 0) return
+                val ep = bridge.endpoint ?: return
+                if (ep.token != token) return
+                if (ep.tcpPort != null) {
+                    logger("[dsh-app] phone control: DSH did not connect to the phone bridge (unix socket nor loopback)")
+                    return
+                }
+                logger("[dsh-app] phone control: DSH did not reach the unix socket; adding the loopback fallback")
+                val next = bridge.addTcp() ?: return
+                rootfs?.let { PhoneGuest.writeConfig(it, next) }
+            }
             prefs.edit().putBoolean(K_TCP_FALLBACK, true).apply()
         } catch (e: Exception) {
             logger("[dsh-app] phone control: loopback fallback failed: ${e.message}")
@@ -639,13 +648,15 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         skillReplaySelections.retire()
         stopSelfChecks()
         background.sealTask()
-        if (stopTransport) bridge.stop()
+        if (stopTransport) synchronized(bridge) {
+            bridge.stop()
+            rootfs?.let { PhoneGuest.clearConfig(it) }
+        }
         operatorBridge.retire()
         sessions.retire()
         displaySelection.clear()
         PhoneRegistry.overlayGate?.clearStatus { /* Stale displayed status only. */ }
         core.worker.retire()
-        if (stopTransport) rootfs?.let { PhoneGuest.clearConfig(it) }
         refreshScreenOff()
     }
 
@@ -975,10 +986,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         // path (Runtime -> Bridge.stop), so capture the runtime only on the connection worker.
         val epoch = skillRuns.epoch()
         return {
+            val op = call.params["op"]
             val value = try {
                 val runtime = RuntimeController.get(app)
                 val origin = runtime.capturePhoneSkillOrigin()
-                val op = call.params["op"]
                 if (origin == null || skillRuns.epoch() != epoch || !runtime.phoneSkillOriginCurrent(origin) ||
                     !isEnabled() && op != "catalog" && op != "get") throw PhoneSkillProblem("unavailable", "Phone control is unavailable.")
                 val drained = if (call.params["op"] == "finish") {
@@ -996,7 +1007,11 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                     val result = learnedSkills.engine(call.params, it, epoch, drained)
                     if (op == "catalog") result + ("control" to isEnabled()) else result
                 }.get()
-            } catch (e: Exception) { skillError(e) }
+            } catch (e: Exception) {
+                val error = skillError(e)
+                if (op == "finish" || op == "offer") error + ("draftSkipped" to
+                    if (skillRuns.epoch() != epoch) "epoch" else "error:${error["error"]}") else error
+            }
             McpServer.result(call.id, value)
         }
     }

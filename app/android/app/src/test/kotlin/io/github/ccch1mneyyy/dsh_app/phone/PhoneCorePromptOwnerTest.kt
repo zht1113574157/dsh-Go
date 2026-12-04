@@ -1306,7 +1306,7 @@ class PhoneCorePromptOwnerTest {
     @Test fun secureCollectedScreenCannotExposeTheSeparatelyReturnedItems() {
         for (driver in listOf(main, background)) {
             driver.collectSnapshot = ScreenSnapshot("${driver.screen.prefix}2", "late collected screen",
-                "Example", "example.app", secure = true, image = byteArrayOf(1), imageMime = "image/png")
+                "Example", "example.app", hidden = true, image = byteArrayOf(1), imageMime = "image/png")
             val result = collectCall("${driver.screen.prefix}1")
             assertTrue(result.isError)
             assertFalse(result.text.contains("late collected item"))
@@ -1698,12 +1698,16 @@ class PhoneCorePromptOwnerTest {
         assertEquals(0, main.focusInputs)
     }
 
-    @Test fun focusRejectsBroadConsentAndClosesCapturedPlan() {
+    @Test fun focusAcceptsAppRoundConsentAndClosesEachCapturedPlan() {
         committedFocusScreen()
         confirm = { Decision.ALLOW_APP_FOR_TASK }
-        assertTrue(focusCall().isError)
-        assertEquals(0, main.focusInputs)
-        assertEquals(1, main.focusCloses)
+        assertFalse(focusCall().isError)
+        committedFocusScreen()
+        assertFalse(focusCall().isError)
+        assertEquals(1, asked)
+        assertTrue(focusRequests.single().allowRound)
+        assertEquals(2, main.focusInputs)
+        assertEquals(2, main.focusCloses)
         assertFalse(tasks.isStopped())
     }
 
@@ -1819,6 +1823,62 @@ class PhoneCorePromptOwnerTest {
         assertEquals(PhoneSkillOutcomes.Result.UNCHANGED, fixture.third.settle(fixture.second.invocation, terminal))
         val key = PhoneSkillOutcomes.Key(fixture.second.request.name, fixture.second.request.revision, fixture.second.bundle.routeSha256)
         assertEquals(1L, fixture.third.counts(key)!!.successes)
+    }
+    @Test fun replaySuccessfulClickReportsVerifiedThroughTheResultOutput() {
+        val fixture = replayFixture()
+        val out = executeReplay(fixture, bind = true)
+        assertFalse(out.text, out.isError)
+        assertEquals(1, main.writes)
+        assertEquals(PhoneSkillOutcomes.Outcome.SUCCESS, fixture.first.finish(fixture.second, true, 1L))
+        fixture.first.retryAccounting(fixture.third)
+        val output = PhoneSkillReplaySelections.output(fixture.first.snapshot(fixture.second))
+        assertFalse(output.text, output.isError)
+        val result = Json.parse(output.text) as Map<*, *>
+        assertEquals("succeeded", result["state"])
+        assertEquals(1L, result["completedSteps"])
+        assertEquals("verified", result["stepDispatch"])
+        val key = PhoneSkillOutcomes.Key(fixture.second.request.name, fixture.second.request.revision, fixture.second.bundle.routeSha256)
+        assertEquals(1L, fixture.third.counts(key)!!.successes)
+    }
+    @Test fun replayLaterUnverifiedClickReportsDispatchAfterAnEarlierVerifiedStep() {
+        val step = PhoneSkillRoute.Step(PhoneSkillRoute.Op.SELECT_OPTION, "app1", PhoneScreen.MAIN,
+            "navigation", "bottom-tabs", PhoneSkillRoute.Value.OptionLiteral("more"), PhoneSkillRoute.Post.OptionSelected)
+        val route = PhoneSkillRoute.Route("phone-task-" + "1".repeat(32), "2".repeat(32), "markor-navigation-v1",
+            listOf("app1"), emptyList(), listOf(step, step))
+        val fixture = replayFixture(preparedRoute = route)
+        val first = checkNotNull(main.replayPlan)
+        val second = object : SkillReplayPlan {
+            override val before = first.before.copy(id = "sReplaySecond")
+            override val target = checkNotNull(first.target).copy(screenId = before.id)
+            override val alreadySatisfied = false
+            override var attempted = false
+            override val post = SkillReplayPost.UNKNOWN
+            override fun perform(allowed: () -> Boolean): ActionResult {
+                check(allowed())
+                attempted = true
+                main.writes++
+                return ActionResult(true, "post unavailable", before)
+            }
+            override fun close() { }
+        }
+        // A later preparation owns a fresh plan; its attempt cannot inherit the first post proof.
+        main.replayPlan = object : SkillReplayPlan by first {
+            override fun perform(allowed: () -> Boolean) = first.perform(allowed).also { main.replayPlan = second }
+        }
+        val out = executeReplay(fixture, bind = true)
+        assertTrue(out.text, out.isError)
+        assertEquals(2, main.writes)
+        assertEquals(PhoneSkillOutcomes.Outcome.UNKNOWN, fixture.first.finish(fixture.second, false, 1L))
+        fixture.first.retryAccounting(fixture.third)
+        val output = PhoneSkillReplaySelections.output(fixture.first.snapshot(fixture.second))
+        assertTrue(output.text, output.isError)
+        val result = Json.parse(output.text) as Map<*, *>
+        assertEquals("unknown", result["state"])
+        assertEquals(1L, result["completedSteps"])
+        assertEquals("dispatched", result["stepDispatch"])
+        val key = PhoneSkillOutcomes.Key(fixture.second.request.name, fixture.second.request.revision, fixture.second.bundle.routeSha256)
+        assertEquals(0L, fixture.third.counts(key)!!.successes)
+        assertEquals(PhoneSkillOutcomes.Outcome.UNKNOWN, fixture.third.counts(key)!!.last)
     }
     @Test fun replayLatePolicyDenialStopsTheOriginalSingleAttempt() {
         val fixture = replayFixture(beforeAttempt = { policies = PhonePolicies(denyPackages = listOf("example.app")) })

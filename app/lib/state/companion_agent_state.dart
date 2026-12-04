@@ -11,6 +11,7 @@ import '../companion/companion_notice_channel.dart';
 import '../companion/companion_notice_host.dart';
 import '../companion/companion_notice_route.dart';
 import '../companion/companion_screen_observer.dart';
+import '../companion/companion_light.dart' show companionLightModel;
 import '../companion/companion_memory_worker.dart';
 import '../companion/companion_state.dart';
 import '../companion/companion_test_log.dart';
@@ -22,6 +23,11 @@ import 'settings_state.dart';
 /// A mode or connection change does not create a second chat runtime. Windows
 /// attach to this owner; disposing a window does not dispose the provider.
 final companionAgentProvider = Provider<CompanionAgent>((ref) {
+  ref.listen(
+    settingsProvider.select((settings) => settings.companionLightModel),
+    (_, model) => companionLightModel = model,
+    fireImmediately: true,
+  );
   final agent = CompanionAgent(
     ref: ref,
     memoryTransport: () => ref.read(companionAgentMemoryTransportProvider),

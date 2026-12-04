@@ -524,7 +524,7 @@ void main() {
     expect(store.task(prior['task_id']! as String), prior);
     // Tables that existed before the upgrade keep their schema, except the
     // ones later versions deliberately alter. New tables are not compared.
-    const altered = {'memory_followups', 'memory_cards', 'memory_messages', 'memory_topics', 'memory_requests'};
+    const altered = {'memory_followups', 'memory_cards', 'memory_messages', 'memory_topics', 'memory_requests', 'memory_card_cleanup_sources'};
     final before = {for (final row in schema) row['name']};
     expect(
       [

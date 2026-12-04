@@ -21,6 +21,8 @@ import io.github.ccch1mneyyy.dsh_app.phone.a11y.ImageGeometry
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.ImageObservation
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.VisualFrame
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.ScreenFormat
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.NativeSearchInput
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.DispatchTargetMatch
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -35,6 +37,8 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.Trace
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneAppIdentity
+import io.github.ccch1mneyyy.dsh_app.phone.TargetInfo
+import io.github.ccch1mneyyy.dsh_app.phone.WriteKind
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillClippedSources
 import io.github.ccch1mneyyy.dsh_app.phone.ActionDeadline
 import android.text.InputType
@@ -49,6 +53,7 @@ import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import io.github.ccch1mneyyy.dsh_app.phone.SensitiveWords
+import io.github.ccch1mneyyy.dsh_app.phone.SafetyRules
 import io.github.ccch1mneyyy.dsh_app.phone.VisualBounds
 import io.github.ccch1mneyyy.dsh_app.phone.VisualNode
 import io.github.ccch1mneyyy.dsh_app.phone.VisualTargets
@@ -80,6 +85,8 @@ class PrivilegedDisplayCore internal constructor(
     // Guarded by lock, one recent frame only; never a permission to drive coordinates.
     private var visualObservation: BackgroundVisualObservation? = null
     private var coordinateObservation: BackgroundCoordinateObservation? = null
+    // One original node only. Any other observation/action or owner cleanup invalidates it.
+    private var pendingSearchSubmit: PendingTextSubmit? = null
 
     private val privileged: Context by lazy {
         if (Process.myUid() == Process.SHELL_UID)
@@ -150,6 +157,9 @@ class PrivilegedDisplayCore internal constructor(
 
     /** [shown] is the package now on top, for `foregroundChanged` only. */
     private class Fault(val code: String, val shown: String? = null) : Exception()
+
+    /** Copied facts from a native read that sent no input. */
+    private class TargetReply(val code: String, val detail: String?, val frame: Bundle) : Exception()
 
     /** The single entry point for both transports. Always returns a response Bundle. */
     fun handle(request: Bundle): Bundle {
@@ -239,6 +249,7 @@ class PrivilegedDisplayCore internal constructor(
                 selfCheckReply = selfCheckReply || selfCheckOwner
                 try { dispatch(op, actionRequest, response, deadline) }
                 catch (e: Throwable) {
+                    clearPendingSearchSubmit()
                     coordinateObservation = null
                     visualObservation = null
                     if (request.get(Proto.OWNER) == owner && (op == Proto.OP_CREATE || op == Proto.OP_LAUNCH)) preview.invalidate()
@@ -249,6 +260,7 @@ class PrivilegedDisplayCore internal constructor(
         } catch (e: Throwable) {
             if (op == Proto.OP_REPLAY_NAVIGATION) response.getBundle(Proto.NAVIGATION)?.putString("post", "unknown")
             if (response.containsKey(Proto.COORDINATE_SCOPE_VERSION)) response.putBoolean(Proto.COORDINATE_SCOPE_KNOWN, false)
+            if (e is TargetReply) response.putAll(e.frame)
             response.putBoolean(Proto.OK, false)
             if (e is ActionDeadline.Reached) response.putBoolean(Proto.ACTION_ATTEMPTED, e.actionAttempted)
             response.putString(Proto.ERROR, failureCode(e))
@@ -261,6 +273,7 @@ class PrivilegedDisplayCore internal constructor(
 
     private fun failureCode(e: Throwable): String = when (e) {
         is Fault -> e.code
+        is TargetReply -> e.code
         is ActionDeadline.Reached -> "deadlineReached"
         is InputProbe.Failure -> e.code
         is InterruptedException -> "cancelled"
@@ -269,11 +282,13 @@ class PrivilegedDisplayCore internal constructor(
     }
 
     private fun failureDetail(e: Throwable): String? =
-        if (e is InputProbe.Failure) e.observation?.encode()
+        if (e is TargetReply) e.detail
+        else if (e is InputProbe.Failure) e.observation?.encode()
         else if (e is Fault || e is ActionDeadline.Reached || e is InterruptedException || e is SecurityException) null
         else e.javaClass.simpleName
 
     private fun dispatch(op: String?, request: Bundle, response: Bundle, actionDeadline: ActionDeadline?) {
+        if (op != Proto.OP_TEXT || !request.containsKey(Proto.PENDING_SEARCH_SUBMIT)) clearPendingSearchSubmit()
         if (SelfCheckTargetRequest.Step.entries.any { it.op == op }) {
             selfCheckTarget(request, response)
             return
@@ -357,8 +372,16 @@ class PrivilegedDisplayCore internal constructor(
             request.get(Proto.CAPTURE_DISPATCH_OBSERVATION), request.containsKey(Proto.ELEMENT), request.getBoolean(Proto.SUBMIT))
         var beforeIdentity: PhoneAppIdentity? = null
         var beforeTree: DispatchTree? = null
-        val keepBefore: ((TreeRead) -> Unit)? = if (captureBefore) { read ->
-            beforeTree = DispatchTree(read.elements, read.complete, read.hasSecrets, request.getInt(Proto.ELEMENT, 0))
+        val keepBefore: ((TreeRead) -> Unit)? = if (captureBefore || request.containsKey(Proto.DISPATCH_TARGET_AUTHORIZATION)) { read ->
+            if (captureBefore) beforeTree = DispatchTree(read.elements, read.complete, read.hasSecrets, read.dispatchTargetId)
+            read.dispatchTarget?.let { actual ->
+                BackgroundDispatchObservation.attach(encode = { BackgroundDispatchTarget.target(actual) },
+                    publish = {
+                        response.putInt(Proto.DISPATCH_TARGET_RECHECK, 0)
+                        response.putInt(Proto.DISPATCH_TARGET_INDEX, actual.elementId)
+                        response.putString(Proto.DISPATCH_TARGET_FACTS, it)
+                    })
+            }
         } else null
         when (op) {
             Proto.OP_CREATE, Proto.OP_LAUNCH -> {
@@ -375,7 +398,7 @@ class PrivilegedDisplayCore internal constructor(
             Proto.OP_COORDINATE -> coordinate(pkg, expected?.uid, request, response, actionDeadline)
             Proto.OP_TAP -> {
                 beforeIdentity = requireShown(pkg, expected?.uid, reportIdentity = captureBefore)
-                tap(pkg, request, keepBefore.takeIf { beforeIdentity != null }, actionDeadline)
+                tap(pkg, request, keepBefore, actionDeadline)
                 waitAfterAction(request)
                 observeAfterAction(pkg, request, response, localVisual = localVisual)
                 if (localVisual) response.putString(Proto.VISUAL_CHANGE,
@@ -383,7 +406,7 @@ class PrivilegedDisplayCore internal constructor(
             }
             Proto.OP_SCROLL -> {
                 beforeIdentity = requireShown(pkg, expected?.uid, reportIdentity = captureBefore)
-                scroll(pkg, request, keepBefore.takeIf { beforeIdentity != null }, actionDeadline)
+                scroll(pkg, request, keepBefore, actionDeadline)
                 waitAfterAction(request)
                 observeAfterAction(pkg, request, response, localVisual = localVisual)
                 if (localVisual) response.putString(Proto.VISUAL_CHANGE,
@@ -397,7 +420,10 @@ class PrivilegedDisplayCore internal constructor(
             }
             Proto.OP_TEXT -> {
                 beforeIdentity = requireShown(pkg, expected?.uid, reportIdentity = captureBefore)
-                typeText(pkg, request, response, keepBefore.takeIf { beforeIdentity != null }, actionDeadline)
+                typeText(pkg, request, response, keepBefore, actionDeadline)
+                // A pending receipt has no postread: another observation would invalidate it.
+                if (response.containsKey(Proto.PENDING_SEARCH_SUBMIT) ||
+                    request.containsKey(Proto.PENDING_SEARCH_SUBMIT) && !request.getBoolean(Proto.SUBMIT)) return
                 waitAfterAction(request)
                 observeAfterAction(pkg, request, response)
             }
@@ -939,6 +965,7 @@ class PrivilegedDisplayCore internal constructor(
     }
 
     private fun releasePhysical(): Boolean {
+        clearPendingSearchSubmit()
         coordinateObservation = null
         closeTreeConnection()
         visualObservation = null
@@ -1085,7 +1112,7 @@ class PrivilegedDisplayCore internal constructor(
         // A read must report its failure; observation after an already-dispatched write
         // must not turn that write into a failed action that a caller might replay.
         val tree = if (requireTree) treeResult.getOrThrow() else treeResult.getOrNull()
-        if (captureResult.isSuccess && shot == null) {
+        if (captureResult.isSuccess && shot == null && tree?.elements.isNullOrEmpty()) {
             if (requireTree) throw Fault("frameNotReady")
             // The action already happened. Never make the caller replay it for an absent frame.
             response.putBoolean(Proto.FRAME_NOT_READY, true)
@@ -1093,6 +1120,9 @@ class PrivilegedDisplayCore internal constructor(
             response.putInt(Proto.COUNT, 0)
             return
         }
+        // A fresh native tree remains usable without pixels, including a bounded null capture.
+        // This is not evidence of FLAG_SECURE and grants no image-based action.
+        if (shot == null && !tree?.elements.isNullOrEmpty()) response.putBoolean(Proto.IMAGE_UNAVAILABLE, true)
         // The screenshot contains the whole viewport, including nodes beyond the emitted
         // text prefix. Never attach it when secrets were found or the scan was incomplete.
         // The typing unlock changes permission to write, never permission to reveal a secret.
@@ -1104,10 +1134,11 @@ class PrivilegedDisplayCore internal constructor(
                 response.putBoolean(Proto.IMAGE_OMITTED, true)
             }
         }
+        val localImage = shot?.local?.forTree(tree != null && tree.complete && tree.elements.isNotEmpty())
         if (coordinates && wantImage && response.containsKey("imageBytes")) {
             val candidate = BackgroundCoordinateObservation.create(UUID.randomUUID().toString(), scopeNow,
-                tree?.visualWindow, tree?.coordinateContext(), shot?.local, tree?.complete == true,
-                tree?.hasSecrets != false, tree?.hasSensitive != false, SystemClock.uptimeMillis())
+                tree?.visualWindow, tree?.coordinateContext(), localImage, tree?.complete == true,
+                tree?.hasSecrets != false, SystemClock.uptimeMillis(), tree?.coordinateSnapshot())
             if (candidate != null) {
                 coordinateObservation = candidate
                 coordinateReceipt(candidate, response)
@@ -1115,7 +1146,7 @@ class PrivilegedDisplayCore internal constructor(
         }
         if (coordinatePost != null) {
             response.putString(Proto.VISUAL_CHANGE, coordinatePost.change(scopeNow, tree?.visualWindow,
-                shot?.local, tree != null && tree.complete && !tree.hasSecrets && !tree.hasSensitive, SystemClock.uptimeMillis()))
+                localImage, tree != null && tree.complete && !tree.hasSecrets, SystemClock.uptimeMillis()))
         }
         if (localVisual && tree != null) {
             val vd = display
@@ -1123,9 +1154,9 @@ class PrivilegedDisplayCore internal constructor(
             val scope = if (vd != null && currentOwner != null) tree.visualWindow?.let {
                 BackgroundVisualObservation.Scope(vd, currentOwner, pkg, it)
             } else null
-            visualObservation = BackgroundVisualObservation.create(scope, shot?.local,
+            visualObservation = BackgroundVisualObservation.create(scope, localImage,
                 tree.complete && tree.elements.count { it.label.isNotEmpty() } >= 5,
-                tree.hasSecrets, tree.hasSensitive, SystemClock.uptimeMillis())
+                tree.hasSecrets, SystemClock.uptimeMillis())
         }
         response.putBoolean(Proto.COORDINATE_SCOPE_KNOWN, tree?.complete == true && tree.visualWindow != null)
         val elements = tree?.elements.orEmpty()
@@ -1148,6 +1179,12 @@ class PrivilegedDisplayCore internal constructor(
                 val b = elements[id - 1].bounds
                 listOf(b.left, b.top, b.right, b.bottom)
             }.toIntArray())
+            // Action facts cover the whole native tree, independent of the printed element prefix.
+            response.putIntArray(Proto.COORDINATE_SENSITIVE_INDICES, tree.sensitiveTargets.map { it.index }.toIntArray())
+            response.putIntArray(Proto.COORDINATE_SENSITIVE_BOUNDS, tree.sensitiveTargets.flatMap {
+                listOf(it.bounds.left, it.bounds.top, it.bounds.right, it.bounds.bottom)
+            }.toIntArray())
+            response.putStringArray(Proto.COORDINATE_SENSITIVE_WORDS, tree.sensitiveTargets.map { it.word }.toTypedArray())
         }
     }
 
@@ -1202,7 +1239,7 @@ class PrivilegedDisplayCore internal constructor(
             Element(index + 1, e.role, e.label, Region.MIDDLE, indent = e.indent,
                 states = e.states, sensitive = e.flags and Proto.FLAG_SENSITIVE != 0,
                 viewId = e.viewId, bounds = ElementBounds(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
-                inputLabel = e.inputLabel)
+                inputLabel = e.inputLabel, nativeLabelHash = e.labelHash)
         }
         fun payloadFor(count: Int) = Bundle().apply {
             emitElements(elements, this, count, detail = true, dismissalContext = dismissalContext)
@@ -1235,16 +1272,25 @@ class PrivilegedDisplayCore internal constructor(
         val role = arrayOfNulls<String>(n); val label = arrayOfNulls<String>(n)
         val viewIds = arrayOfNulls<String>(n)
         val inputLabels = arrayOfNulls<String>(n)
+        val labelHashes = arrayOfNulls<String>(n)
         val states = arrayOfNulls<String>(n); val flags = IntArray(n)
         val region = IntArray(n); val indent = IntArray(n)
         val bounds = if (detail) IntArray(n * 4) else null
+        val nativeBounds = IntArray(n * 4)
+        val windows = IntArray(n)
+        val checked = IntArray(n)
         for (i in 0 until n) {
             val e = capped[i]
             role[i] = e.role; label[i] = e.label; states[i] = e.states.joinToString("\u0001")
             viewIds[i] = e.viewId
             inputLabels[i] = e.inputLabel
+            labelHashes[i] = e.labelHash
             flags[i] = if (dismissalContext) e.flags else e.flags and Proto.FLAG_DISMISS_DESCRIPTION_SAFE.inv()
             region[i] = e.region; indent[i] = e.indent
+            windows[i] = e.windowId
+            checked[i] = e.checked?.let { if (it) 1 else 0 } ?: -1
+            nativeBounds[i * 4] = e.bounds.left; nativeBounds[i * 4 + 1] = e.bounds.top
+            nativeBounds[i * 4 + 2] = e.bounds.right; nativeBounds[i * 4 + 3] = e.bounds.bottom
             if (bounds != null) {
                 bounds[i * 4] = e.bounds.left; bounds[i * 4 + 1] = e.bounds.top
                 bounds[i * 4 + 2] = e.bounds.right; bounds[i * 4 + 3] = e.bounds.bottom
@@ -1252,6 +1298,9 @@ class PrivilegedDisplayCore internal constructor(
         }
         response.putStringArray(Proto.A_ROLE, role)
         response.putStringArray(Proto.A_LABEL, label)
+        response.putStringArray(Proto.A_LABEL_HASH, labelHashes)
+        response.putIntArray(Proto.A_MATCH_COUNT, BackgroundTargetMatch.identityCounts(
+            elements.mapIndexed { index, node -> targetElement(index + 1, node) }).copyOf(n))
         response.putStringArray(Proto.A_INPUT_LABEL, inputLabels)
         response.putStringArray(Proto.A_VIEW_ID, viewIds)
         response.putStringArray(Proto.A_STATES, states)
@@ -1259,6 +1308,10 @@ class PrivilegedDisplayCore internal constructor(
         response.putIntArray(Proto.A_REGION, region)
         response.putIntArray(Proto.A_INDENT, indent)
         if (bounds != null) response.putIntArray(Proto.A_BOUNDS, bounds)
+        response.putInt(Proto.ELEMENT_MATCH_VERSION, 1)
+        response.putIntArray(Proto.A_WINDOW_ID, windows)
+        response.putIntArray(Proto.A_NATIVE_BOUNDS, nativeBounds)
+        response.putIntArray(Proto.A_CHECKED, checked)
     }
 
     private fun appLabel(pkg: String): String? {
@@ -1498,11 +1551,15 @@ class PrivilegedDisplayCore internal constructor(
 
     private class TreeRead(val targetId: Int = 0, val inspectVisual: Boolean = false,
                            val targetEvidence: SelfCheckTargetEvidence? = null, coordinates: Boolean = false,
-                           val captureSources: Boolean = false) {
+                           val captureSources: Boolean = false, val targetWitness: AccessibilityNodeInfo? = null,
+                           retainTargets: Boolean = false) {
         val coordinateDigest: MessageDigest? = if (coordinates) MessageDigest.getInstance("SHA-256") else null
         val coordinateNodes: ArrayList<VisualNode>? = if (coordinates) ArrayList() else null
         val coordinateElementIds = HashMap<Int, Int>()
+        val coordinateFacts = ArrayList<BackgroundCoordinateContext.Node>()
+        fun coordinateSnapshot() = BackgroundCoordinateContext(coordinateFacts, eligibleNodes)
         var eligibleNodes: List<Int> = emptyList()
+        val sensitiveTargets = ArrayList<BackgroundCoordinateTarget>()
         fun coordinateContext(): String? {
             val digest = coordinateDigest ?: return null
             // Final classification uses the whole real tree, including output-truncated blockers.
@@ -1517,7 +1574,15 @@ class PrivilegedDisplayCore internal constructor(
         var complete = true
         var hasSecrets = false
         var targetWindowId: Int? = null
+        var nativeWindowId: Int? = null
         var target: AccessibilityNodeInfo? = null
+        var targetFocused: Boolean = false
+        val targetNodes: ArrayList<AccessibilityNodeInfo>? = if (retainTargets) ArrayList() else null
+        var dispatchTargetId = targetId
+        var dispatchTarget: TargetInfo? = null
+        var dispatchSelectorRecordable: Boolean? = null
+        var dispatchSelectorResolved: io.github.ccch1mneyyy.dsh_app.phone.runtime.PlanSelector.Literal? = null
+        var dispatchSelectorResolvedRecordable: Boolean? = null
     }
 
     private fun requireTreeReady() {
@@ -1560,6 +1625,8 @@ class PrivilegedDisplayCore internal constructor(
         targetId: Int = 0, scanOtherWindows: Boolean = false, inspectVisual: Boolean = false,
         targetEvidence: SelfCheckTargetEvidence? = null, coordinates: Boolean = false,
         navigation: NavigationRead? = null, captureSources: Boolean = false,
+        targetWitness: AccessibilityNodeInfo? = null, verifyInputFocus: Boolean = false,
+        chooseTarget: ((TreeRead) -> Int)? = null,
     ): TreeRead {
         if (navigation != null) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
@@ -1579,8 +1646,10 @@ class PrivilegedDisplayCore internal constructor(
             for (window in windows) roots.add(window.root)
             val selected = BackgroundTree.selectApplicationWindow(roots.map { it?.packageName?.toString() }, pkg)
                 ?: throw Fault(if (roots.firstOrNull() != null) "displayTargetChanged" else "treeUnavailable")
-            val tree = TreeRead(targetId, inspectVisual, targetEvidence, coordinates, captureSources)
-            if (targetEvidence != null) tree.targetWindowId = windows[selected.index].id
+            val tree = TreeRead(targetId, inspectVisual, targetEvidence, coordinates, captureSources,
+                targetWitness = targetWitness, retainTargets = chooseTarget != null)
+            tree.nativeWindowId = windows[selected.index].id
+            tree.targetWindowId = windows[selected.index].id
             if (displayWindows.size == 1 && windows.size == 1) {
                 val window = windows[selected.index]
                 tree.visualWindow = try {
@@ -1592,6 +1661,8 @@ class PrivilegedDisplayCore internal constructor(
             try {
                 walk(roots[selected.index]!!, tree, 0, 600, navigation = navigation)
                 assignRegions(tree.elements)
+                if (verifyInputFocus) tree.targetFocused = inputFocusMatches(
+                    windows[selected.index], roots[selected.index], tree.target)
                 if (scanOtherWindows) for (index in selected.scanOrder.drop(1)) {
                     try {
                         // Same privacy walk and total budget, but never expose secondary
@@ -1607,13 +1678,17 @@ class PrivilegedDisplayCore internal constructor(
                 tree.coordinateNodes?.let { nodes ->
                     val b = tree.visualWindow
                     if (b != null) tree.eligibleNodes = VisualTargets.eligible(nodes,
-                        VisualBounds(b.left, b.top, b.right, b.bottom), tree.complete && !tree.hasSecrets && !tree.hasSensitive)
+                        VisualBounds(b.left, b.top, b.right, b.bottom), tree.complete && !tree.hasSecrets)
+                }
+                if (chooseTarget != null) {
+                    tree.dispatchTargetId = chooseTarget(tree)
+                    tree.target = tree.targetNodes?.getOrNull(tree.dispatchTargetId - 1)?.let(AccessibilityNodeInfo::obtain)
                 }
                 return tree
             } catch (e: Throwable) {
                 tree.target?.recycle()
                 throw e
-            }
+            } finally { tree.targetNodes?.forEach { it.recycle() } }
         } finally { roots.forEach { it?.recycle() } }
     }
 
@@ -1658,22 +1733,14 @@ class PrivilegedDisplayCore internal constructor(
             val bounds = Rect().also { node.getBoundsInScreen(it) }
             val fields = listOf(node.text, node.contentDescription, node.hintText, node.viewIdResourceName,
                 node.className, node.packageName).map { it?.toString() }
-            if (fields.any { (it?.length ?: 0) > 4096 }) tree.hasSensitive = true
-            else {
-                // Length prefixes distinguish null/empty and field boundaries without retaining text.
-                for (field in fields) {
-                    val bytes = field?.toByteArray(Charsets.UTF_8)
-                    digest.update(ByteBuffer.allocate(4).putInt(bytes?.size ?: -1).array())
-                    if (bytes != null) digest.update(bytes)
-                }
-            }
             val metadata = intArrayOf(parentIndex, if (actionClick) 1 else 0, indent, node.childCount, bounds.left, bounds.top, bounds.right, bounds.bottom,
                 node.inputType, if (node.isVisibleToUser) 1 else 0, if (node.isEnabled) 1 else 0,
                 if (node.isClickable) 1 else 0, if (node.isLongClickable) 1 else 0, if (node.isEditable) 1 else 0,
                 if (node.isScrollable) 1 else 0, if (node.isPassword) 1 else 0, if (node.isShowingHintText) 1 else 0,
                 if (node.isCheckable) 1 else 0, if (node.isChecked) 1 else 0,
                 if (node.isSelected) 1 else 0, if (node.isFocused) 1 else 0)
-            digest.update(ByteBuffer.allocate(metadata.size * 4).apply { metadata.forEach { putInt(it) } }.array())
+            tree.coordinateFacts += BackgroundCoordinateContext.record(digest, fields, metadata,
+                checkNotNull(tree.coordinateNodes)[coordinateIndex])
         }
         var childIndent = indent
         if (emitElements) {
@@ -1681,10 +1748,20 @@ class PrivilegedDisplayCore internal constructor(
             val emit = actionable || (text.isNotEmpty() && node.isVisibleToUser)
             if (emit && node.isVisibleToUser) {
                 val rect = Rect().also { node.getBoundsInScreen(it) }
-                tree.elements.add(toElement(node, text, rect, indent, tree.captureSources))
-                if (coordinateIndex >= 0) tree.coordinateElementIds[coordinateIndex] = tree.elements.size
+                tree.elements.add(toElement(node, text, rect, indent, tree.captureSources, checkNotNull(tree.nativeWindowId)))
+                if (coordinateIndex >= 0) {
+                    tree.coordinateElementIds[coordinateIndex] = tree.elements.size
+                    BackgroundCoordinateTarget.from(tree.elements.size,
+                        VisualBounds(rect.left, rect.top, rect.right, rect.bottom), VisualBounds(0, 0, width, height),
+                        text, node.contentDescription?.toString(), node.hintText?.toString(), node.viewIdResourceName)
+                        ?.let { tree.sensitiveTargets += it }
+                }
                 // Retain the exact node assigned this screen id, not whichever editor has focus.
-                if (tree.elements.size == tree.targetId) tree.target = AccessibilityNodeInfo.obtain(node)
+                if (tree.targetWitness?.let { it == node } ?: (tree.elements.size == tree.targetId)) {
+                    if (tree.target != null) { tree.target?.recycle(); tree.complete = false }
+                    tree.target = AccessibilityNodeInfo.obtain(node)
+                }
+                tree.targetNodes?.add(AccessibilityNodeInfo.obtain(node))
                 if (node.isScrollable) childIndent = indent + 1
             }
         }
@@ -1695,7 +1772,8 @@ class PrivilegedDisplayCore internal constructor(
         }
     }
 
-    private fun toElement(node: AccessibilityNodeInfo, text: String, rect: Rect, indent: Int, captureSources: Boolean = false): BgNode {
+    private fun toElement(node: AccessibilityNodeInfo, text: String, rect: Rect, indent: Int, captureSources: Boolean = false,
+                          windowId: Int = node.windowId): BgNode {
         val cls = node.className?.toString().orEmpty()
         val password = node.isPassword || secretInput(node)
         val hint = node.hintText?.toString().orEmpty()
@@ -1721,6 +1799,8 @@ class PrivilegedDisplayCore internal constructor(
         if (node.isPassword) flags = flags or Proto.FLAG_PASSWORD
         if (secret) flags = flags or Proto.FLAG_SECRET
         if (node.isEditable) flags = flags or Proto.FLAG_EDITABLE
+        if (node.isEditable && NativeSearchInput.matches(node))
+            flags = flags or Proto.FLAG_SEARCH_FIELD
         if (node.isClickable) flags = flags or Proto.FLAG_CLICKABLE
         if (node.isLongClickable) flags = flags or Proto.FLAG_LONGCLICK
         if (node.isScrollable) flags = flags or Proto.FLAG_SCROLLABLE
@@ -1732,7 +1812,9 @@ class PrivilegedDisplayCore internal constructor(
             node.text?.toString(), node.isShowingHintText, viewId) else null
         val labelSource = text.takeIf { captureSources && !password && !secret &&
             label.endsWith("…") && it.length > ScreenFormat.LABEL_CAP }
-        return BgNode(role, label, states, flags, indent, rect, node.packageName?.toString(), viewId, inputLabel, labelSource)
+        return BgNode(role, label, states, flags, indent, rect, node.packageName?.toString(), viewId, inputLabel, labelSource,
+            windowId, if (node.isCheckable) node.isChecked else null,
+            BackgroundTree.labelHash(text, description.ifBlank { hint }, filled, password, secret))
     }
 
     private fun role(node: AccessibilityNodeInfo, cls: String): String = when {
@@ -1797,30 +1879,110 @@ class PrivilegedDisplayCore internal constructor(
                                onRead: ((TreeRead) -> Unit)? = null): BgNode {
         val index = request.getInt(Proto.ELEMENT, -1)
         if (index < 1) throw Fault("invalidArguments")
-        var captured: TreeRead? = null
-        val e = if (target == null) {
-            val tree = readTree(displayId(), pkg, captureSources = onRead != null).also { if (onRead != null) captured = it }
-            val fresh = tree.elements.getOrNull(index - 1) ?: throw Fault("elementMissing")
+        if (target == null) {
+            val tree = readTree(displayId(), pkg, captureSources = request.getBoolean(Proto.CAPTURE_DISPATCH_OBSERVATION))
+            val selected = selectElement(pkg, request, tree)
+            val fresh = tree.elements[selected - 1]
             if (request.containsKey(Proto.LOCAL_DISMISS) &&
                 !BackgroundLocalDismiss.freshTargetSafe(tree.complete, fresh.flags, fresh.states,
                     singleWindow = tree.visualWindow != null, hasSecrets = tree.hasSecrets)) throw Fault("staleSnapshot")
-            fresh
-        } else {
-            val fresh = readTargetSnapshot(target.run, 0)
-            if (fresh.windowId != target.windowId || fresh.index != index || fresh.element.bounds != target.element.bounds)
-                throw Fault("targetChanged")
-            fresh.element
+            checkDispatchTarget(pkg, request, tree, if (request.getString(Proto.OP) == Proto.OP_SCROLL) WriteKind.SCROLL
+                else if (request.getBoolean(Proto.LONG)) WriteKind.LONG_TAP else WriteKind.TAP)
+            onRead?.invoke(tree)
+            return fresh
         }
+        val fresh = readTargetSnapshot(target.run, 0)
+        if (fresh.windowId != target.windowId || fresh.index != index || fresh.element.bounds != target.element.bounds)
+            throw Fault("targetChanged")
+        val e = fresh.element
         val expectRole = request.getString(Proto.EXPECT_ROLE)
         val expectLabel = request.getString(Proto.EXPECT_LABEL)
         val expectViewId = request.getString(Proto.EXPECT_VIEW_ID)
-        // The whole label is part of the identity: safety was checked against the observed
-        // target, so "Invoice 12 view" turning into "Invoice 12 delete" must not pass.
-        if (expectRole != null && expectRole != e.role ||
-            expectLabel != null && expectLabel != e.label ||
-            expectViewId != null && expectViewId != e.viewId) throw Fault(if (target == null) "staleSnapshot" else "targetChanged")
-        captured?.let { onRead?.invoke(it) }
+        if (expectRole != null && expectRole != e.role || expectLabel != null && expectLabel != e.label ||
+            expectViewId != null && expectViewId != e.viewId) throw Fault("targetChanged")
         return e
+    }
+
+    private fun targetElement(id: Int, node: BgNode): Element = Element(id, node.role, node.label, Region.MIDDLE,
+        indent = node.indent, states = node.states, sensitive = node.flags and Proto.FLAG_SENSITIVE != 0,
+        packageName = node.packageName, isPassword = node.flags and Proto.FLAG_PASSWORD != 0,
+        isSecretField = node.flags and Proto.FLAG_SECRET != 0, isEditable = node.flags and Proto.FLAG_EDITABLE != 0,
+        viewId = node.viewId, isScrollable = node.flags and Proto.FLAG_SCROLLABLE != 0, inputLabel = node.inputLabel,
+        bounds = ElementBounds(node.bounds.left, node.bounds.top, node.bounds.right, node.bounds.bottom),
+        nativeWindowId = node.windowId, nativeBounds = ElementBounds(node.bounds.left, node.bounds.top, node.bounds.right, node.bounds.bottom),
+        nativeChecked = node.checked, nativeLabelHash = node.labelHash)
+
+    private fun selectElement(pkg: String, request: Bundle, tree: TreeRead): Int {
+        val elements = tree.elements.mapIndexed { index, node -> targetElement(index + 1, node) }
+        val literal = if (request.containsKey(Proto.DISPATCH_SELECTOR))
+            (request.get(Proto.DISPATCH_SELECTOR) as? String)?.let(BackgroundDispatchTarget::selector)
+                ?: throw Fault("invalidArguments") else null
+        val matched = if (literal == null) BackgroundTargetMatch.resolve(request::get, elements, tree.complete) else {
+            // The selector sees the same bounded native prefix that its dispatch observation carries.
+            val count = detailedElements(tree.elements, tree.complete).getInt(Proto.COUNT)
+            val facts = elements.take(count).mapIndexed { index, element ->
+                val flags = tree.elements[index].flags
+                BackgroundRuntime.Fact(element, flags and Proto.FLAG_CLICKABLE != 0,
+                    flags and Proto.FLAG_LONGCLICK != 0, flags and Proto.FLAG_FOCUSED != 0)
+            }
+            BackgroundTargetMatch.literal(literal, facts, pkg, tree.complete, elements.size - count)
+        }
+        val selected = (matched as? DispatchTargetMatch.Result.Found<Element>)?.target ?: throw TargetReply(
+            "targetMatchRefused", DispatchTargetMatch.refusal(matched,
+                literal?.text ?: request.getString(Proto.EXPECT_LABEL).orEmpty().ifEmpty { request.getString(Proto.EXPECT_ROLE).orEmpty() }),
+            targetFrame(pkg, request, tree).apply {
+                if (matched is DispatchTargetMatch.Result.Ambiguous) {
+                    putBoolean(Proto.DISPATCH_TARGET_AMBIGUOUS, true)
+                    if (matched.candidates.isNotEmpty())
+                        putString(Proto.DISPATCH_TARGET_CANDIDATES, BackgroundDispatchTarget.candidates(matched.candidates))
+                }
+            })
+        tree.dispatchTargetId = selected.id
+        tree.dispatchSelectorRecordable = selected.selectorRecordable
+        tree.dispatchSelectorResolved = selected.selectorResolved
+        tree.dispatchSelectorResolvedRecordable = selected.selectorResolvedRecordable
+        return selected.id
+    }
+
+    /** This frame is copied from the failed selection, without an extra read or input. */
+    private fun targetFrame(pkg: String, request: Bundle, tree: TreeRead): Bundle {
+        val shown = shownApp()
+        if (shown?.packageName != pkg) throw Fault("foregroundChanged", shown?.packageName)
+        return detailedElements(tree.elements, tree.complete).apply {
+            putShown(this, openedPackage(request, pkg), shown)
+            putBoolean(Proto.PORTRAIT, height >= width)
+            putBoolean(Proto.SECURE, false)
+            putBoolean(Proto.FRAME_NOT_READY, false)
+            putBoolean(Proto.ACTION_ATTEMPTED, false)
+            putStringArray(Proto.DISPATCH_READ_PACKAGES, targetReadPackages(pkg, tree).toTypedArray())
+        }
+    }
+
+    private fun targetReadPackages(pkg: String, tree: TreeRead): Set<String> = linkedSetOf(pkg).apply {
+        tree.elements.mapNotNullTo(this) { it.packageName?.takeIf { name -> name.isNotBlank() && name.length <= 255 } }
+    }
+
+    private fun checkDispatchTarget(pkg: String, request: Bundle, tree: TreeRead, kind: WriteKind) {
+        val encoded = request.get(Proto.DISPATCH_TARGET_AUTHORIZATION) as? String ?: return
+        val previous = BackgroundDispatchTarget.authorization(encoded) ?: throw Fault("invalidArguments")
+        val node = tree.elements[tree.dispatchTargetId - 1]
+        val actual = TargetInfo(previous.target.screenId, tree.dispatchTargetId, node.role, node.label,
+            node.packageName ?: pkg, null, node.flags and Proto.FLAG_PASSWORD != 0,
+            node.flags and Proto.FLAG_SECRET != 0, node.flags and Proto.FLAG_EDITABLE != 0, node.viewId, node.inputLabel,
+            isSearchField = node.flags and Proto.FLAG_SEARCH_FIELD != 0,
+            selectorRecordable = tree.dispatchSelectorRecordable, selectorResolved = tree.dispatchSelectorResolved,
+            selectorResolvedRecordable = tree.dispatchSelectorResolvedRecordable,
+            selectorReadPackages = if (tree.dispatchSelectorResolved == null) emptySet() else targetReadPackages(pkg, tree))
+        tree.dispatchTarget = actual
+        if (BackgroundDispatchTarget.needsPolicy(kind, actual, previous, request.getBoolean(Proto.ALLOW_SECRET),
+                request.getString(Proto.TEXT))) {
+            val frame = targetFrame(pkg, request, tree).apply {
+                putInt(Proto.DISPATCH_TARGET_RECHECK, 1)
+                putInt(Proto.DISPATCH_TARGET_INDEX, tree.dispatchTargetId)
+                putString(Proto.DISPATCH_TARGET_FACTS, BackgroundDispatchTarget.target(actual))
+            }
+            throw TargetReply("dispatchTargetRecheck", null, frame)
+        }
     }
 
     private fun coordinateScope(shown: PhoneAppIdentity?): BackgroundCoordinateObservation.Scope? {
@@ -1852,8 +2014,9 @@ class PrivilegedDisplayCore internal constructor(
         val tree = readTree(displayId(), pkg, scanOtherWindows = true, inspectVisual = true, coordinates = true)
         // The scope is the app the observation was taken from; another app on top fails its match below.
         val scope = coordinateScope(shownApp()?.identity) ?: throw Fault("foregroundChanged", foregroundPackage())
-        if (!tree.complete || tree.hasSecrets || tree.hasSensitive ||
-            !observed.matches(scope, tree.visualWindow, tree.coordinateContext(), geometry, SystemClock.uptimeMillis()))
+        if (!tree.complete || tree.hasSecrets ||
+            !observed.matches(scope, tree.visualWindow, tree.coordinateContext(), geometry, SystemClock.uptimeMillis(),
+                action, tree.coordinateSnapshot()))
             throw Fault("targetChanged")
         var before = detailedElements(tree.elements, tree.complete).apply {
             putInt(Proto.COORDINATE_BEFORE_VERSION, 1)
@@ -2042,71 +2205,238 @@ class PrivilegedDisplayCore internal constructor(
         injectSwipe(p[0], p[1], p[2], p[3], duration, actionDeadline)
     }
 
-    private fun globalKey(key: String?, actionDeadline: ActionDeadline? = null) {
+    private fun globalKey(key: String?, actionDeadline: ActionDeadline? = null,
+                          beforeDown: (() -> Boolean)? = null): Boolean {
         val code = KEYS[key] ?: throw Fault("invalidArguments")
         val now = SystemClock.uptimeMillis()
+        if (beforeDown?.invoke() == false) return false
         injectKey(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0), actionDeadline)
         sleepChecked(4)
         injectKey(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0))
+        return true
+    }
+
+    private fun inputFocusMatches(window: AccessibilityWindowInfo, root: AccessibilityNodeInfo?,
+                                  target: AccessibilityNodeInfo?): Boolean {
+        if (!window.isFocused || target == null) return false
+        val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        return try { focused == target && focused.windowId == window.id } finally { focused.recycle() }
+    }
+
+    private data class TextInputIdentity(val window: Int, val viewId: String?, val inputType: Int,
+                                         val bounds: Rect, val inputLabel: String?)
+    private fun textInputIdentity(node: AccessibilityNodeInfo): TextInputIdentity = TextInputIdentity(
+        node.windowId, node.viewIdResourceName, node.inputType, Rect().also { node.getBoundsInScreen(it) },
+        BackgroundTree.inputLabel(node.contentDescription?.toString().orEmpty(), node.hintText?.toString().orEmpty(),
+            node.text?.toString(), node.isShowingHintText, node.viewIdResourceName))
+
+    private data class PendingTextSubmit(val token: String, val owner: String, val pkg: String,
+        val uid: Int?, val displayId: Int, val witness: AccessibilityNodeInfo, val identity: TextInputIdentity,
+        val element: BgNode, val text: String, val inputApplied: Boolean, val deadline: ActionDeadline?)
+
+    private fun clearPendingSearchSubmit() {
+        val old = pendingSearchSubmit
+        pendingSearchSubmit = null
+        old?.witness?.recycle()
+    }
+
+    private fun keepPendingSearchSubmit(pkg: String, request: Bundle, response: Bundle,
+                                        node: AccessibilityNodeInfo, text: String, inputApplied: Boolean,
+                                        actionDeadline: ActionDeadline?) {
+        clearPendingSearchSubmit()
+        requireShown(pkg, request.get(Proto.TARGET_UID) as? Int)
+        val identity = textInputIdentity(node)
+        val element = toElement(node, bestText(node), identity.bounds, 0)
+        val pending = PendingTextSubmit(UUID.randomUUID().toString(), checkNotNull(owner), pkg,
+            request.get(Proto.TARGET_UID) as? Int, displayId(), AccessibilityNodeInfo.obtain(node),
+            identity, element, text, inputApplied, actionDeadline)
+        pendingSearchSubmit = pending
+        response.putString(Proto.PENDING_SEARCH_SUBMIT, pending.token)
+        response.putBoolean(Proto.SEARCH_SUBMIT_INPUT_APPLIED, inputApplied)
+        response.putBundle(Proto.SEARCH_SUBMIT_TARGET, Bundle().also { emitElements(listOf(element), it, count = 1) })
+        putShown(response, openedPackage(request, pkg), shownApp())
+    }
+
+    /** A new tree must resolve the saved native identity, not merely a reusable element number. */
+    private fun freshSubmitTree(automation: UiAutomation, pkg: String, witness: AccessibilityNodeInfo): TreeRead {
+        val tree = readTree(automation, displayId(), pkg, targetWitness = witness, verifyInputFocus = true)
+        val node = tree.target ?: throw Fault("textTargetChanged")
+        if (!node.refresh() || node != witness || node.windowId != tree.targetWindowId ||
+            node.packageName?.toString() != pkg || !node.isEditable || !node.isEnabled || !node.isVisibleToUser) {
+            node.recycle()
+            throw Fault("textTargetChanged")
+        }
+        return tree
+    }
+
+    private fun submitTextNode(automation: UiAutomation, pkg: String, node: AccessibilityNodeInfo,
+                               identity: TextInputIdentity, text: String, focused: Boolean,
+                               actionDeadline: ActionDeadline?, allowSecret: Boolean,
+                               searchChanged: ((AccessibilityNodeInfo) -> Unit)? = null) {
+        if (!focused || !node.isFocused || node.isShowingHintText || node.text?.toString() != text)
+            throw Fault("textTargetChanged")
+        val action = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id else -1
+        if (action >= 0 && node.actionList.any { it.id == action }) {
+            actionDeadline?.beforeAction()
+            if (!node.performAction(action)) throw Fault("textSubmitUnconfirmed")
+            return // A rejected/uncertain node action never falls through to a second submission.
+        }
+        // Older systems keep their supported Enter path, guarded at its actual KEY_DOWN boundary.
+        globalKey("enter", actionDeadline) {
+            val fresh = freshSubmitTree(automation, pkg, node)
+            val original = checkNotNull(fresh.target)
+            try {
+                if (isSecret(original) && !allowSecret) throw Fault("textRequiresManual")
+                val same = textInputIdentity(original) == identity && fresh.targetFocused && original.isFocused
+                val search = same && fresh.complete && identity.viewId != null && identity.inputType != InputType.TYPE_NULL &&
+                    !isSecret(original) && NativeSearchInput.matches(original)
+                if (searchChanged != null && !search) {
+                    searchChanged(original)
+                    false
+                } else {
+                    if (!same || original.isShowingHintText || original.text?.toString() != text)
+                        throw Fault("textTargetChanged")
+                    requireShown(pkg, null)
+                    true
+                }
+            } finally { original.recycle() }
+        }
+    }
+
+    private fun completeSearchSubmit(pkg: String, request: Bundle, response: Bundle) {
+        val pending = pendingSearchSubmit
+        pendingSearchSubmit = null // Consume before validation and before any physical action.
+        try {
+            if (pending == null || request.get(Proto.PENDING_SEARCH_SUBMIT) != pending.token ||
+                request.get(Proto.SUBMIT) !is Boolean || request.get(Proto.OWNER) != pending.owner ||
+                pkg != pending.pkg || displayId() != pending.displayId) throw Fault("textTargetChanged")
+            if (!request.getBoolean(Proto.SUBMIT)) return // Explicit disposal has no input side effect.
+            if (pending.inputApplied) response.putBoolean(Proto.ACCEPTED, true)
+            requireShown(pkg, pending.uid)
+            pending.deadline?.check()
+            val vd = display ?: throw Fault("displayMissing")
+            withTreeConnection(vd.display, pkg, "textConnectionUnavailable") { automation ->
+                val read = freshSubmitTree(automation, pkg, pending.witness)
+                val node = checkNotNull(read.target)
+                try {
+                    val current = toElement(node, bestText(node), Rect(), 0)
+                    if (textInputIdentity(node) != pending.identity || current.role != pending.element.role ||
+                        current.label != pending.element.label || isSecret(node) && !request.getBoolean(Proto.ALLOW_SECRET))
+                        throw Fault("textTargetChanged")
+                    if (pending.inputApplied && (node.isShowingHintText || node.text?.toString() != pending.text))
+                        throw Fault("textTargetChanged")
+                    // Ordinary consent names the original input. Restoring it never targets a new focus.
+                    if (!read.targetFocused || !node.isFocused) {
+                        requireShown(pkg, pending.uid)
+                        pending.deadline?.beforeAction()
+                        if (!node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) throw Fault("textFocusMissing")
+                    }
+                    if (!pending.inputApplied) setTextAndReadback(automation, node, pending.text, response, pending.deadline)
+                    val fresh = freshSubmitTree(automation, pkg, pending.witness)
+                    val original = checkNotNull(fresh.target)
+                    try {
+                        if (textInputIdentity(original) != pending.identity ||
+                            original.isShowingHintText || original.text?.toString() != pending.text ||
+                            isSecret(original) && !request.getBoolean(Proto.ALLOW_SECRET)) throw Fault("textTargetChanged")
+                        requireShown(pkg, pending.uid)
+                        submitTextNode(automation, pkg, original, pending.identity, pending.text, fresh.targetFocused, pending.deadline, request.getBoolean(Proto.ALLOW_SECRET))
+                    } finally { original.recycle() }
+                } finally { node.recycle() }
+            }
+        } finally { pending?.witness?.recycle() }
+    }
+
+    private fun setTextAndReadback(automation: UiAutomation, node: AccessibilityNodeInfo, text: String,
+                                   response: Bundle, actionDeadline: ActionDeadline?) {
+        val arguments = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        actionDeadline?.beforeAction()
+        val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+        response.putBoolean(Proto.ACCEPTED, accepted)
+        if (!accepted) throw Fault("inputRejected")
+        val deadline = SystemClock.uptimeMillis() + 1500
+        while (true) {
+            runCatching { invoke(automation, "clearCache") }
+            if (!node.refresh()) throw Fault("textTargetChanged")
+            val now = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+            if (now == text) break
+            if (SystemClock.uptimeMillis() >= deadline) throw Fault("textReadbackMismatch")
+            sleepChecked(50)
+        }
+        response.putString(Proto.READBACK, BackgroundTree.cap(text))
     }
 
     private fun typeText(pkg: String, request: Bundle, response: Bundle, onRead: ((TreeRead) -> Unit)? = null,
                          actionDeadline: ActionDeadline? = null) {
+        if (request.containsKey(Proto.PENDING_SEARCH_SUBMIT)) {
+            completeSearchSubmit(pkg, request, response)
+            return
+        }
         val text = request.get(Proto.TEXT) as? String ?: throw Fault("invalidArguments")
         val index = request.getInt(Proto.ELEMENT, -1)
         if (index < 1 || text.length > 500 || '\u0000' in text) throw Fault("invalidArguments")
         val vd = display ?: throw Fault("displayMissing")
         withTreeConnection(vd.display, pkg, "textConnectionUnavailable") { automation ->
-            var captured: TreeRead? = null
-            val node = readTree(automation, vd.display.displayId, pkg, index, captureSources = onRead != null).also { if (onRead != null) captured = it }
-                .target ?: throw Fault("elementMissing")
-            try {
-                if (!node.refresh()) throw Fault("textTargetChanged")
-                val current = toElement(node, bestText(node), Rect(), 0)
-                val expectRole = request.getString(Proto.EXPECT_ROLE)
-                val expectLabel = request.getString(Proto.EXPECT_LABEL)
-                val expectViewId = request.getString(Proto.EXPECT_VIEW_ID)
-                if (expectRole != null && expectRole != current.role ||
-                    expectLabel != null && expectLabel != current.label ||
-                    expectViewId != null && expectViewId != current.viewId) throw Fault("staleSnapshot")
-                if (isSecret(node) && !request.getBoolean(Proto.ALLOW_SECRET, false)) throw Fault("textRequiresManual")
-                if (!node.isEditable || node.actionList.none { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
-                    throw Fault("textUnsupported")
-                requireShown(pkg, null)
-                val submit = request.getBoolean(Proto.SUBMIT)
-                if (submit) {
-                    if (!node.isFocused) {
-                        actionDeadline?.beforeAction()
-                        if (!node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) throw Fault("textFocusMissing")
-                    }
-                    if (!node.refresh() || !node.isFocused) throw Fault("textTargetChanged")
-                }
-                requireShown(pkg, null)
-                if (!submit) captured?.let { onRead?.invoke(it) }
-                // type(id, text) replaces the entire value, regardless of the old selection.
-                val arguments = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                }
-                actionDeadline?.beforeAction()
-                val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
-                response.putBoolean(Proto.ACCEPTED, accepted)
-                if (!accepted) throw Fault("inputRejected")
-                val deadline = SystemClock.uptimeMillis() + 1500
-                while (true) {
-                    runCatching { invoke(automation, "clearCache") }
+            while (true) {
+                if (released.get() || Thread.currentThread().isInterrupted) throw Fault("cancelled")
+                actionDeadline?.check()
+                val captured = readTree(automation, vd.display.displayId, pkg,
+                    captureSources = request.getBoolean(Proto.CAPTURE_DISPATCH_OBSERVATION),
+                    chooseTarget = { selectElement(pkg, request, it) })
+                val node = captured.target ?: throw Fault("elementMissing")
+                try {
                     if (!node.refresh()) throw Fault("textTargetChanged")
-                    val now = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
-                    if (now == text) break
-                    if (SystemClock.uptimeMillis() >= deadline) throw Fault("textReadbackMismatch")
-                    sleepChecked(50)
-                }
-                response.putString(Proto.READBACK, BackgroundTree.cap(text))
-                if (submit) {
-                    if (!node.isFocused) throw Fault("textTargetChanged")
+                    val selected = captured.dispatchTargetId
+                    val prior = captured.elements[selected - 1]
+                    val bounds = Rect().also { node.getBoundsInScreen(it) }
+                    captured.elements[selected - 1] = toElement(node, bestText(node), bounds, prior.indent,
+                        captured.captureSources)
+                    if (selectElement(pkg, request, captured) != selected) continue
+                    checkDispatchTarget(pkg, request, captured, WriteKind.TYPE)
+                    if (isSecret(node) && !request.getBoolean(Proto.ALLOW_SECRET, false)) throw Fault("textRequiresManual")
+                    if (!node.isEditable || node.actionList.none { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                        throw Fault("textUnsupported")
                     requireShown(pkg, null)
-                    globalKey("enter", actionDeadline)
-                }
-            } finally { node.recycle() }
+                    val submit = request.getBoolean(Proto.SUBMIT)
+                    onRead?.invoke(captured)
+                    val requiresSearchSubmit = submit && request.getBoolean(Proto.REQUIRE_SEARCH_SUBMIT)
+                    val identity = textInputIdentity(node)
+                    if (requiresSearchSubmit && !NativeSearchInput.matches(node)) {
+                        keepPendingSearchSubmit(pkg, request, response, node, text, inputApplied = false, actionDeadline = actionDeadline)
+                        return@withTreeConnection
+                    }
+                    if (submit) {
+                        if (!node.isFocused) {
+                            actionDeadline?.beforeAction()
+                            if (!node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) throw Fault("textFocusMissing")
+                        }
+                        if (!node.refresh() || !node.isFocused) throw Fault("textTargetChanged")
+                    }
+                    requireShown(pkg, null)
+                    setTextAndReadback(automation, node, text, response, actionDeadline)
+                    if (submit) {
+                        val fresh = freshSubmitTree(automation, pkg, node)
+                        val original = checkNotNull(fresh.target)
+                        try {
+                            requireShown(pkg, null)
+                            if (isSecret(original) && !request.getBoolean(Proto.ALLOW_SECRET)) throw Fault("textRequiresManual")
+                            val same = textInputIdentity(original) == identity && fresh.targetFocused && original.isFocused
+                            val search = same && fresh.complete && identity.viewId != null && identity.inputType != InputType.TYPE_NULL &&
+                                !isSecret(original) && NativeSearchInput.matches(original)
+                            if (requiresSearchSubmit && !search) {
+                                keepPendingSearchSubmit(pkg, request, response, original, text, inputApplied = true, actionDeadline = actionDeadline)
+                                return@withTreeConnection
+                            }
+                            if (!same) throw Fault("textTargetChanged")
+                            submitTextNode(automation, pkg, original, identity, text, fresh.targetFocused, actionDeadline, request.getBoolean(Proto.ALLOW_SECRET),
+                                searchChanged = if (requiresSearchSubmit) { changed ->
+                                    keepPendingSearchSubmit(pkg, request, response, changed, text,
+                                        inputApplied = true, actionDeadline = actionDeadline)
+                                } else null)
+                        } finally { original.recycle() }
+                    }
+                    return@withTreeConnection
+                } finally { node.recycle() }
+            }
         }
     }
 
@@ -2249,6 +2579,9 @@ class BgNode(
     val viewId: String? = null,
     val inputLabel: String? = null,
     internal val labelSource: String? = null,
+    val windowId: Int,
+    val checked: Boolean?,
+    val labelHash: String,
 ) {
     var region: Int = 1
 }
